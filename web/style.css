@@ -1,0 +1,47 @@
+html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+#map { position: absolute; inset: 0; }
+
+#panel {
+  position: absolute; top: 12px; left: 12px; width: 240px;
+  background: rgba(255, 255, 255, 0.92); border-radius: 10px; padding: 12px 14px;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18); font-size: 13px; color: #1d2733;
+}
+#panel h1 { font-size: 17px; margin: 0; }
+#panel .sub { margin: 2px 0 10px; color: #5a6675; font-size: 12px; }
+.row { display: block; margin: 8px 0; }
+.row input[type=range] { width: 100%; }
+.row.check { display: flex; gap: 6px; align-items: center; }
+#exagVal { float: right; color: #5a6675; }
+.buttons { display: flex; gap: 6px; margin: 10px 0; }
+.buttons button {
+  flex: 1; padding: 6px; border: 1px solid #c5ced8; background: #fff; border-radius: 6px; cursor: pointer;
+}
+.buttons button.on { background: #1f5fd6; color: #fff; border-color: #1f5fd6; }
+
+#legend { list-style: none; padding: 0; margin: 8px 0; columns: 2; }
+#legend li { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 12px; }
+.sw { display: inline-block; width: 18px; height: 4px; border-radius: 2px; }
+.sw.green { background: #2e9b3e; }
+.sw.blue { background: #1f5fd6; }
+.sw.black { background: #111; }
+.sw.dblack { background: #111; box-shadow: 0 0 0 1.5px #f2c200; }
+.sw.glade { background: repeating-linear-gradient(90deg, #555 0 4px, transparent 4px 7px); }
+.sw.lift { background: #d62828; }
+
+.status { color: #a35200; font-size: 12px; margin: 6px 0 0; }
+.status:empty { display: none; }
+.help { color: #5a6675; font-size: 11px; margin: 6px 0 0; }
+
+.maplibregl-popup-content { font-size: 13px; }
+.maplibregl-popup-content h3 { margin: 0 0 4px; font-size: 14px; }
+.maplibregl-popup-content table td { padding: 1px 6px 1px 0; }
+
+#days { margin: 10px 0 4px; border-top: 1px solid #dde3ea; padding-top: 8px; }
+#days summary { font-weight: 600; cursor: pointer; }
+#daysCount { font-weight: 400; color: #5a6675; }
+.buttons.small { margin: 6px 0; }
+.buttons.small button { padding: 3px; font-size: 12px; }
+#dayList { list-style: none; padding: 0; margin: 0; max-height: 34vh; overflow-y: auto; }
+#dayList li { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; font-size: 12px; }
+#dayList .dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 3px; flex: none; }
+#dayList .stats { color: #5a6675; font-size: 11px; }

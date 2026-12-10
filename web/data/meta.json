@@ -1,0 +1,44 @@
+{
+ "name": "Okemo Mountain (raw data prototype)",
+ "bounds": [
+  -72.75968,
+  43.38188,
+  -72.70688,
+  43.43266
+ ],
+ "context_bounds": [
+  -72.83968,
+  43.32188,
+  -72.62688,
+  43.49266
+ ],
+ "center": [
+  -72.73328,
+  43.40727
+ ],
+ "summit": {
+  "lon": -72.75185,
+  "lat": 43.40456,
+  "elev_m": 1019.6
+ },
+ "min_elev_m": 303.8,
+ "terrain": {
+  "tiles": "data/terrain/{z}/{x}/{y}.png",
+  "encoding": "mapbox",
+  "minzoom": 10,
+  "maxzoom": 16,
+  "tileSize": 256
+ },
+ "dem_geotiff": "data/dem_okemo_2m_utm18n.tif",
+ "crs_dem": "EPSG:26918",
+ "vertical_datum": "NAVD88 (meters)",
+ "sources": [
+  "Elevation: USGS 3D Elevation Program 1 m DEM, VT_Statewide_A23 (public domain)",
+  "Runs and lifts: (c) OpenStreetMap contributors, ODbL"
+ ],
+ "generated": "2026-12-10T02:24:51Z",
+ "counts": {
+  "runs": 149,
+  "lifts": 21
+ }
+}

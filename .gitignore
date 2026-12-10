@@ -1,0 +1,20 @@
+# Big or re-downloadable data (rebuild with prep/prep_data.py)
+data/*.tif
+data/osm_raw.json
+*.aux.xml
+
+# Raw phone GPS exports: personal location history. Remove these two lines
+# only if you're fine with them being public in the repo.
+gpx/raw/
+web/data/tracks/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# OS / editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/

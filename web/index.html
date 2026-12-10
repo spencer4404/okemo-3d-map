@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Okemo 3D (lidar prototype)</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@6.21.0/dist/maplibre-gl.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="map"></div>
+
+  <aside id="panel">
+    <h1>Okemo in 3D</h1>
+    <p class="sub">Bare-earth lidar terrain with OpenStreetMap runs and lifts</p>
+
+    <label class="row">Terrain exaggeration <span id="exagVal">1.0×</span>
+      <input id="exag" type="range" min="1" max="3" step="0.1" value="1">
+    </label>
+    <label class="row check"><input id="sat" type="checkbox"> Satellite imagery</label>
+    <label class="row check"><input id="labels" type="checkbox" checked> Run and lift names</label>
+    <div class="buttons">
+      <button id="orbit">Orbit</button>
+      <button id="reset">Reset view</button>
+    </div>
+
+    <ul id="legend">
+      <li><i class="sw green"></i>Easier</li>
+      <li><i class="sw blue"></i>More difficult</li>
+      <li><i class="sw black"></i>Most difficult</li>
+      <li><i class="sw dblack"></i>Expert</li>
+      <li><i class="sw glade"></i>Glade (dashed)</li>
+      <li><i class="sw lift"></i>Lift</li>
+    </ul>
+    <details id="days" open>
+      <summary>My ski days <span id="daysCount"></span></summary>
+      <div class="buttons small"><button id="allDays">All</button><button id="noDays">None</button></div>
+      <ul id="dayList"></ul>
+      <p class="help">Solid = skiing, dotted = lift ride. Elevation comes from the lidar, not the phone.</p>
+    </details>
+    <p id="status" class="status"></p>
+    <p class="help">Drag to pan. Right-drag or Ctrl+drag to rotate and tilt. Click a run or lift for details.</p>
+  </aside>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
