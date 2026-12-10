@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Okemo 3D (low-poly v2)</title>
+  <link rel="stylesheet" href="v2/style.css">
+  <script type="importmap">
+    { "imports": {
+        "three": "https://unpkg.com/three@0.187.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.187.0/examples/jsm/"
+    } }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div id="labels"></div>
+
+  <aside id="panel">
+    <h1>Okemo</h1>
+    <p class="sub">Low-poly mountain, built from lidar and OpenStreetMap</p>
+
+    <label class="row">Mountain height <span id="exagVal">1.8×</span>
+      <input id="exag" type="range" min="1" max="3" step="0.1" value="1.8">
+    </label>
+    <label class="row check"><input id="trees" type="checkbox" checked> Trees</label>
+    <label class="row check"><input id="labelsOn" type="checkbox" checked> Trail and lift names</label>
+
+    <div class="views" id="views"></div>
+
+    <ul id="legend">
+      <li><i class="ic green"></i>Easier</li>
+      <li><i class="ic blue"></i>More difficult</li>
+      <li><i class="ic black"></i>Most difficult</li>
+      <li><i class="ic dblack"><b></b><b></b></i>Expert</li>
+      <li><i class="ic lift"></i>Lift</li>
+    </ul>
+    <p class="help">Drag to move, right-drag (or two fingers) to turn and tilt, scroll to zoom.
+      WASD / arrow keys also move. Click a name for details.</p>
+    <p class="help"><a href="index.html">Open the lidar map (v1)</a></p>
+    <p id="status" class="status">Loading the mountain…</p>
+  </aside>
+
+  <div id="card" hidden></div>
+  <canvas id="minimap" width="180" height="240" title="Click to jump there"></canvas>
+  <p id="credit">Elevation: USGS 3DEP lidar · Runs and lifts: © OpenStreetMap contributors</p>
+
+  <script type="module" src="v2/main.js"></script>
+</body>
+</html>

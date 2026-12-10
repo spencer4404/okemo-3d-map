@@ -1,0 +1,81 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif; }
+body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color: #1e2a36; }
+#scene { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+/* Floating trail and lift names */
+#labels { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }
+.lbl {
+  position: absolute; left: 0; top: 0; transform-origin: 50% 100%;
+  display: flex; align-items: center; gap: 5px; white-space: nowrap;
+  padding: 3px 9px 3px 6px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92); border: 2px solid #fff;
+  box-shadow: 0 2px 6px rgba(20, 40, 60, 0.25);
+  font-size: 12px; font-weight: 700; color: #22313f; pointer-events: auto; cursor: pointer;
+  will-change: transform; user-select: none;
+}
+.lbl::after {
+  content: ""; position: absolute; left: 50%; bottom: -7px; margin-left: -5px;
+  border: 5px solid transparent; border-top-color: #fff; border-bottom: 0;
+}
+.lbl.lift { background: #c8372d; color: #fff; border-color: #fff; }
+.lbl:hover { z-index: 5; filter: brightness(1.05); }
+
+/* Difficulty icons, drawn in CSS (no resort art) */
+.ic { display: inline-block; width: 11px; height: 11px; flex: none; position: relative; }
+.ic.green { background: #2ea043; border-radius: 50%; }
+.ic.blue { background: #2062d6; }
+.ic.black { background: #19191c; transform: rotate(45deg) scale(0.85); }
+.ic.dblack { width: 20px; }
+.ic.dblack b { position: absolute; top: 0; width: 11px; height: 11px; background: #19191c; transform: rotate(45deg) scale(0.75); }
+.ic.dblack b:last-child { left: 9px; }
+.ic.unknown { background: #888; border-radius: 3px; }
+.ic.lift { background: #c8372d; border-radius: 3px; border: 2px solid #fff; box-shadow: 0 0 0 1px #c8372d; }
+.lbl.lift .ic.lift { box-shadow: none; }
+
+#panel {
+  position: fixed; top: 14px; left: 14px; width: 244px; padding: 14px 16px;
+  background: rgba(255, 255, 255, 0.9); border-radius: 18px;
+  box-shadow: 0 6px 20px rgba(20, 50, 80, 0.2); backdrop-filter: blur(6px);
+}
+#panel h1 { margin: 0; font-size: 26px; letter-spacing: 0.5px; color: #1d4e7a; }
+.sub { margin: 2px 0 12px; font-size: 12px; color: #55697c; }
+.row { display: block; font-size: 13px; font-weight: 600; margin: 8px 0; }
+.row input[type=range] { width: 100%; accent-color: #2a7bd1; }
+.row span { float: right; color: #2a7bd1; }
+.check { display: flex; gap: 6px; align-items: center; font-weight: 500; }
+.views { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.views button {
+  border: 0; border-radius: 999px; padding: 5px 11px; font: inherit; font-size: 12px; font-weight: 700;
+  background: #e3eef9; color: #1d4e7a; cursor: pointer;
+}
+.views button:hover { background: #cfe2f5; }
+#legend { list-style: none; padding: 0; margin: 8px 0; font-size: 12px; columns: 2; }
+#legend li { display: flex; gap: 6px; align-items: center; margin: 3px 0; }
+.help { font-size: 11px; color: #607385; margin: 6px 0; }
+.help a { color: #2a7bd1; }
+.status { font-size: 12px; color: #b0441d; margin: 4px 0 0; min-height: 1em; }
+
+#card {
+  position: fixed; top: 14px; right: 14px; width: 230px; padding: 12px 14px;
+  background: rgba(255, 255, 255, 0.95); border-radius: 16px; box-shadow: 0 6px 20px rgba(20, 50, 80, 0.2);
+  font-size: 13px;
+}
+#card h3 { margin: 0 0 6px; display: flex; gap: 6px; align-items: center; font-size: 15px; }
+#card table { width: 100%; border-collapse: collapse; }
+#card td { padding: 2px 0; }
+#card td:last-child { text-align: right; font-weight: 700; }
+#card .x { position: absolute; top: 6px; right: 10px; border: 0; background: none; font-size: 18px; cursor: pointer; color: #789; }
+
+#minimap {
+  position: fixed; right: 14px; bottom: 28px; width: 180px; height: 240px;
+  border-radius: 16px; background: #f4f8fa; box-shadow: 0 6px 20px rgba(20, 50, 80, 0.2);
+  cursor: crosshair;
+}
+#credit { position: fixed; right: 14px; bottom: 4px; margin: 0; font-size: 10px; color: #4d6275; }
+
+@media (max-width: 700px) {
+  #panel { width: auto; right: 14px; padding: 10px 12px; }
+  #legend, .help { display: none; }
+  #minimap { width: 120px; height: 160px; }
+}

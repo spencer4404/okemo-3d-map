@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""
+Okemo 3D map, v2 data prep: a stylized, low-poly "game board" version of the mountain.
+
+Reads what prep_data.py already made:
+  data/dem_okemo_2m_utm18n.tif   2 m lidar DEM (UTM 18N)
+  web/data/trails.geojson        OSM runs
+  web/data/lifts.geojson         OSM lifts
+  web/data/ski_area.geojson      OSM ski area outline
+
+Writes web/data/v2/:
+  heights.bin    Float32 grid of ground heights (m), row 0 = north edge, low-poly resolution
+  inside.bin     Uint8 grid, 1 where the vertex is part of the cropped mountain
+  surface.png    Ground texture over the same extent: snowy forest floor, white trails,
+                 a thin difficulty stripe down each trail, cleared lift lines
+  trees.bin      Float32 [x, z, scale, rotation, shade] per pine tree (local metres)
+  scene.json     Grid layout, lifts, trail centerlines and label anchors
+
+Coordinates in the outputs are local metres: x = east of the centre, z = south of the centre
+(three.js convention, so north is -z). Heights stay in real metres; the page exaggerates them.
+
+Usage:
+  python prep/prep_v2.py
+  python prep/prep_v2.py --cell 20 --tex 2.5
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import rasterio
+from PIL import Image, ImageDraw, ImageFilter
+from pyproj import Transformer
+from scipy import ndimage
+
+ROOT = Path(__file__).resolve().parent.parent
+DEM_PATH = ROOT / "data" / "dem_okemo_2m_utm18n.tif"
+WEB_DATA = ROOT / "web" / "data"
+OUT = WEB_DATA / "v2"
+
+# --- Look and scale (all GUESSes, tuned by eye) ---------------------------------------
+# OSM runs are centerlines with no width. Real Okemo trails are roughly 20-60 m wide; we draw
+# them a bit wider than life so they read at "game" zoom and leave room for little skiers later.
+TRAIL_WIDTH_M = {"green": 42, "blue": 40, "black": 36, "double_black": 32, "unknown": 36}
+GLADE_WIDTH_M = 30          # gladed runs: snow with sparse trees
+STRIPE_WIDTH_M = 4.5        # the difficulty stripe down the middle
+LIFT_CLEARING_M = 16        # cleared corridor under each lift
+CROP_BUFFER_M = 260         # how much forest to keep around the runs and lifts
+PAD_M = 400                 # extra margin around the runs before cropping
+TREE_SPACING_M = 13.0       # jittered grid spacing for pines
+GLADE_TREE_KEEP = 0.22      # share of trees kept inside glades
+
+COLORS = {
+    "floor": (196, 211, 208),        # snowy forest floor between the pines
+    "floor_dark": (178, 196, 194),
+    "snow": (250, 252, 255),         # trail snow
+    "snow_edge": (226, 235, 245),    # soft blue edge of the trail
+    "lift_clear": (232, 238, 240),
+    "green": (46, 160, 67),
+    "blue": (32, 98, 214),
+    "black": (25, 25, 28),
+    "double_black": (25, 25, 28),
+    "unknown": (130, 130, 130),
+}
+
+
+def log(*a):
+    print("[v2]", *a, flush=True)
+
+
+def lines_of(geom):
+    t = geom["type"]
+    if t == "LineString":
+        return [geom["coordinates"]]
+    if t == "MultiLineString":
+        return geom["coordinates"]
+    if t == "Polygon":
+        return [geom["coordinates"][0]]
+    if t == "MultiPolygon":
+        return [p[0] for p in geom["coordinates"]]
+    return []
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cell", type=float, default=20.0, help="low-poly grid spacing in metres")
+    ap.add_argument("--tex", type=float, default=2.5, help="ground texture metres per pixel")
+    ap.add_argument("--seed", type=int, default=7)
+    args = ap.parse_args()
+    rng = np.random.default_rng(args.seed)
+    OUT.mkdir(parents=True, exist_ok=True)
+
+    trails = json.loads((WEB_DATA / "trails.geojson").read_text())["features"]
+    lifts = json.loads((WEB_DATA / "lifts.geojson").read_text())["features"]
+    area_path = WEB_DATA / "ski_area.geojson"
+    areas = json.loads(area_path.read_text())["features"] if area_path.exists() else []
+
+    to_utm = Transformer.from_crs(4326, 26918, always_xy=True)
+
+    def proj(coords):
+        a = np.asarray(coords, dtype=float)
+        x, y = to_utm.transform(a[:, 0], a[:, 1])
+        return np.column_stack([x, y])
+
+    # Project everything once.
+    T = []
+    for f in trails:
+        p = f["properties"]
+        for ln in lines_of(f["geometry"]):
+            T.append({"xy": proj(ln), "poly": f["geometry"]["type"].endswith("Polygon"), "p": p})
+    L = [{"xy": proj(ln), "p": f["properties"]} for f in lifts for ln in lines_of(f["geometry"])]
+    A = [proj(ln) for f in areas for ln in lines_of(f["geometry"])]
+
+    allxy = np.vstack([t["xy"] for t in T] + [l["xy"] for l in L])
+    dem = rasterio.open(DEM_PATH)
+    x0 = max(allxy[:, 0].min() - PAD_M, dem.bounds.left + 50)
+    x1 = min(allxy[:, 0].max() + PAD_M, dem.bounds.right - 50)
+    y0 = max(allxy[:, 1].min() - PAD_M, dem.bounds.bottom + 50)
+    y1 = min(allxy[:, 1].max() + PAD_M, dem.bounds.top - 50)
+    c = args.cell
+    nx = int((x1 - x0) // c) + 1
+    ny = int((y1 - y0) // c) + 1
+    x1, y0 = x0 + (nx - 1) * c, y1 - (ny - 1) * c
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    log(f"extent {x1 - x0:.0f} x {y1 - y0:.0f} m, grid {nx} x {ny} at {c} m")
+
+    # --- low-poly heights: smooth the 2 m DEM, then sample at the coarse grid ---------
+    z = dem.read(1).astype(np.float32)
+    if np.isnan(z).any():
+        z[np.isnan(z)] = np.nanmin(z)
+    z = ndimage.gaussian_filter(z, sigma=c / dem.res[0] * 0.45)
+    gx = x0 + np.arange(nx) * c
+    gy = y1 - np.arange(ny) * c
+    inv = ~dem.transform
+    cols, _ = inv * (gx, np.full_like(gx, gy[0]))
+    _, rows = inv * (np.full_like(gy, gx[0]), gy)
+    R, C = np.meshgrid(rows - 0.5, cols - 0.5, indexing="ij")
+    heights = ndimage.map_coordinates(z, [R, C], order=1, mode="nearest").astype(np.float32)
+
+    def ground(x, y):
+        """Smoothed lidar elevation at UTM x, y (arrays)."""
+        cc, rr = inv * (np.asarray(x), np.asarray(y))
+        return ndimage.map_coordinates(z, [np.asarray(rr) - 0.5, np.asarray(cc) - 0.5], order=1, mode="nearest")
+
+    # --- texture canvas -----------------------------------------------------------------
+    s = args.tex
+    W = int(round((x1 - x0) / s))
+    H = int(round((y1 - y0) / s))
+    SS = 2  # supersample for smooth edges
+
+    def px(xy, k=1.0):
+        return [((x - x0) / s * k, (y1 - y) / s * k) for x, y in xy]
+
+    # --- crop mask: ski area + runs + lifts, buffered and smoothed -----------------------
+    mres = 10.0
+    mw, mh = int((x1 - x0) / mres) + 1, int((y1 - y0) / mres) + 1
+    mimg = Image.new("L", (mw, mh), 0)
+    md = ImageDraw.Draw(mimg)
+    k = s / mres
+    for ring in A:
+        md.polygon(px(ring, k), fill=255)
+    for t in T:
+        md.line(px(t["xy"], k), fill=255, width=int(2 * CROP_BUFFER_M / mres), joint="curve")
+        if t["poly"]:
+            md.polygon(px(t["xy"], k), fill=255)
+    for l in L:
+        md.line(px(l["xy"], k), fill=255, width=int(2 * CROP_BUFFER_M / mres), joint="curve")
+    for t in T + L:
+        r = CROP_BUFFER_M / mres
+        for (ux, uy) in px(t["xy"], k)[:: max(1, len(t["xy"]) - 1)]:
+            md.ellipse([ux - r, uy - r, ux + r, uy + r], fill=255)
+    m = np.array(mimg) > 0
+    disk = lambda r: (np.hypot(*np.mgrid[-r:r + 1, -r:r + 1]) <= r)
+    m = ndimage.binary_closing(np.pad(m, 20), structure=disk(14))[20:-20, 20:-20]
+    m = ndimage.binary_fill_holes(m)
+    m = ndimage.binary_opening(m, structure=disk(6))
+    lab, n = ndimage.label(m)
+    if n > 1:
+        sizes = ndimage.sum(m, lab, range(1, n + 1))
+        m = lab == (1 + int(np.argmax(sizes)))
+    # smooth outline
+    m = ndimage.gaussian_filter(m.astype(np.float32), 3) > 0.5
+
+    def mask_at(x, y):
+        cc = (np.asarray(x) - x0) / mres
+        rr = (y1 - np.asarray(y)) / mres
+        return ndimage.map_coordinates(m.astype(np.float32), [rr, cc], order=1, mode="constant") > 0.5
+
+    GX, GY = np.meshgrid(gx, gy)
+    inside = mask_at(GX, GY).astype(np.uint8)
+    log(f"inside vertices: {inside.sum()} of {inside.size}")
+
+    # --- trail and stripe masks -------------------------------------------------------
+    trail_img = Image.new("L", (W * SS, H * SS), 0)      # snow
+    edge_img = Image.new("L", (W * SS, H * SS), 0)       # slightly wider, for a soft edge
+    glade_img = Image.new("L", (W * SS, H * SS), 0)      # glade (sparse trees)
+    lift_img = Image.new("L", (W * SS, H * SS), 0)
+    td, ed, gd, ld = (ImageDraw.Draw(i) for i in (trail_img, edge_img, glade_img, lift_img))
+
+    def round_line(draw, pts, width, fill=255):
+        draw.line(pts, fill=fill, width=max(1, int(round(width))), joint="curve")
+        r = width / 2
+        for (ux, uy) in (pts[0], pts[-1]):
+            draw.ellipse([ux - r, uy - r, ux + r, uy + r], fill=fill)
+
+    for t in T:
+        p = t["p"]
+        pts = px(t["xy"], SS)
+        if len(pts) < 2:
+            continue
+        if t["poly"]:
+            (gd if p.get("gladed") else td).polygon(pts, fill=255)
+            ed.polygon(pts, fill=255)
+            continue
+        w = (GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36)) / s * SS
+        round_line(gd if p.get("gladed") else td, pts, w)
+        round_line(ed, pts, w + 5 / s * SS)
+    for l in L:
+        pts = px(l["xy"], SS)
+        round_line(ld, pts, LIFT_CLEARING_M / s * SS)
+
+    def arr(img):
+        return np.asarray(img.resize((W, H), Image.LANCZOS), dtype=np.float32) / 255.0
+
+    trail_a, edge_a, glade_a, lift_a = arr(trail_img), arr(edge_img), arr(glade_img), arr(lift_img)
+
+    # --- paint the ground texture ------------------------------------------------------
+    noise = ndimage.gaussian_filter(rng.standard_normal((H, W)).astype(np.float32), 4)
+    noise /= np.abs(noise).max() + 1e-6
+    base = np.array(COLORS["floor"], np.float32)
+    dark = np.array(COLORS["floor_dark"], np.float32)
+    tmix = np.clip(0.5 + noise, 0, 1)[..., None]
+    img = base * (1 - tmix) + dark * tmix
+
+    def blend(img, a, color):
+        a = np.clip(a, 0, 1)[..., None]
+        return img * (1 - a) + np.array(color, np.float32) * a
+
+    img = blend(img, lift_a * 0.9, COLORS["lift_clear"])
+    img = blend(img, edge_a, COLORS["snow_edge"])
+    img = blend(img, np.maximum(glade_a * 0.85, 0), COLORS["snow"])
+    img = blend(img, trail_a, COLORS["snow"])
+
+    # Difficulty stripes: easiest first so harder runs sit on top where they cross.
+    order = {"unknown": 0, "green": 1, "blue": 2, "black": 3, "double_black": 4}
+    stripes = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stripes)
+    sw = STRIPE_WIDTH_M / s * SS
+    for t in sorted(T, key=lambda t: order.get(t["p"].get("difficulty"), 0)):
+        if t["poly"]:
+            continue
+        p = t["p"]
+        d = p.get("difficulty", "unknown")
+        col = COLORS.get(d, COLORS["unknown"]) + (255,)
+        pts = px(t["xy"], SS)
+        if len(pts) < 2:
+            continue
+        if p.get("gladed"):
+            # dashed stripe for glades
+            seg_len, gap = 14 / s * SS, 10 / s * SS
+            for a, b in dashes(pts, seg_len, gap):
+                sd.line([a, b], fill=col, width=max(1, int(sw)))
+        elif d == "double_black":
+            for off in (-1, 1):
+                sd.line(offset_line(pts, off * sw * 0.8), fill=col, width=max(1, int(sw * 0.8)), joint="curve")
+        else:
+            sd.line(pts, fill=col, width=max(1, int(sw)), joint="curve")
+    stripes = np.asarray(stripes.resize((W, H), Image.LANCZOS), dtype=np.float32)
+    sa = stripes[..., 3:4] / 255.0
+    img = img * (1 - sa) + stripes[..., :3] * sa
+
+    # Alpha = the cropped board (the 3D page ignores it; the minimap uses it).
+    alpha = np.asarray(Image.fromarray((ndimage.binary_dilation(m, iterations=2) * 255).astype(np.uint8))
+                       .resize((W, H), Image.BILINEAR))
+    rgba = np.dstack([np.clip(img, 0, 255).astype(np.uint8), alpha])
+    Image.fromarray(rgba, "RGBA").save(OUT / "surface.png", optimize=True)
+    log(f"surface.png {W} x {H} px")
+
+    # --- pine trees -----------------------------------------------------------------
+    sp = TREE_SPACING_M
+    tx, ty = np.meshgrid(np.arange(x0, x1, sp), np.arange(y0, y1, sp))
+    tx = tx.ravel() + rng.uniform(-0.45, 0.45, tx.size) * sp
+    ty = ty.ravel() + rng.uniform(-0.45, 0.45, ty.size) * sp
+    ci = np.clip(((tx - x0) / s).astype(int), 0, W - 1)
+    ri = np.clip(((y1 - ty) / s).astype(int), 0, H - 1)
+    # keep clear of trail edges (with a little margin) and lift corridors
+    clear = ndimage.maximum_filter(np.maximum(edge_a, lift_a), size=3)
+    ok = mask_at(tx, ty) & (clear[ri, ci] < 0.15) & (trail_a[ri, ci] < 0.05)
+    # thin out near the crop edge so the board edge doesn't look like a wall of trees
+    edge_dist = ndimage.distance_transform_edt(m) * mres
+    ed_at = ndimage.map_coordinates(edge_dist, [(y1 - ty) / mres, (tx - x0) / mres], order=0)
+    ok &= ed_at > 6
+    in_glade = glade_a[ri, ci] > 0.5
+    ok &= ~in_glade | (rng.random(tx.size) < GLADE_TREE_KEEP)
+    # small random clearings so the forest isn't uniform
+    clearing = ndimage.gaussian_filter(rng.standard_normal((H // 8 + 1, W // 8 + 1)), 3)
+    ok &= clearing[ri // 8, ci // 8] < np.quantile(clearing, 0.9)
+    tx, ty = tx[ok], ty[ok]
+    elev = ground(tx, ty)
+    # smaller trees near the summit (wind-stunted spruce-fir)
+    top = float(heights.max())
+    alt = np.clip((elev - (top - 180)) / 180, 0, 1)
+    scale = rng.uniform(0.8, 1.25, tx.size) * (1 - 0.35 * alt)
+    rot = rng.uniform(0, 2 * math.pi, tx.size)
+    shade = rng.uniform(0, 1, tx.size)
+    trees = np.column_stack([tx - cx, cy - ty, scale, rot, shade]).astype(np.float32)
+    trees.tofile(OUT / "trees.bin")
+    log(f"trees: {len(trees)}")
+
+    heights.tofile(OUT / "heights.bin")
+    inside.tofile(OUT / "inside.bin")
+
+    # --- scene.json: lifts, trails, labels ---------------------------------------------
+    def local(xy):
+        return [[round(float(x - cx), 1), round(float(cy - y), 1)] for x, y in xy]
+
+    def resample(xy, step):
+        seg = np.hypot(*np.diff(xy, axis=0).T)
+        dist = np.concatenate([[0], np.cumsum(seg)])
+        if dist[-1] == 0:
+            return xy, dist
+        n = max(2, int(dist[-1] // step) + 1)
+        d = np.linspace(0, dist[-1], n)
+        return np.column_stack([np.interp(d, dist, xy[:, 0]), np.interp(d, dist, xy[:, 1])]), d
+
+    lifts_out = []
+    for l in L:
+        p = l["p"]
+        xy = l["xy"]
+        lifts_out.append({
+            "name": p.get("name"), "type": p.get("aerialway"), "seats": p.get("occupancy"),
+            "length_m": p.get("length_m"), "vertical_m": p.get("vertical_m"),
+            "path": local(xy),  # bottom -> top (prep_data.py orients lifts)
+        })
+
+    trails_out = []
+    for t in T:
+        if t["poly"]:
+            continue
+        p = t["p"]
+        xy, _ = resample(t["xy"], 10.0)
+        trails_out.append({
+            "name": p.get("name"), "difficulty": p.get("difficulty"), "gladed": bool(p.get("gladed")),
+            "length_m": p.get("length_m"), "vertical_m": p.get("vertical_m"),
+            "width_m": GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36),
+            "path": local(xy),  # top -> bottom as mapped in OSM (usually downhill)
+        })
+
+    # One label per trail name, on its longest piece, a third of the way down.
+    best = {}
+    for t in trails_out:
+        if not t["name"]:
+            continue
+        ln = t["length_m"] or 0
+        if t["name"] not in best or ln > best[t["name"]][0]:
+            best[t["name"]] = (ln, t)
+    labels = []
+    for name, (ln, t) in best.items():
+        path = t["path"]
+        a = path[min(len(path) - 1, len(path) // 3)]
+        labels.append({"name": name, "kind": "trail", "difficulty": t["difficulty"], "at": a,
+                       "priority": float(ln)})
+
+    scene = {
+        "generated_by": "prep/prep_v2.py",
+        "crs": "EPSG:26918",
+        "center_utm": [round(cx, 2), round(cy, 2)],
+        "grid": {"nx": nx, "ny": ny, "cell": c, "x0": round(x0 - cx, 2), "z0": round(cy - y1, 2)},
+        "texture": {"file": "surface.png", "width": W, "height": H, "m_per_px": s},
+        "min_h": float(heights[inside > 0].min()), "max_h": float(heights.max()),
+        "trees": {"file": "trees.bin", "count": int(len(trees)), "fields": ["x", "z", "scale", "rot", "shade"]},
+        "lifts": lifts_out,
+        "trails": trails_out,
+        "labels": labels,
+        "sources": [
+            "Elevation: USGS 3D Elevation Program 1 m DEM, VT_Statewide_A23 (public domain)",
+            "Runs and lifts: (c) OpenStreetMap contributors, ODbL",
+        ],
+    }
+    (OUT / "scene.json").write_text(json.dumps(scene, separators=(",", ":")))
+    log("wrote", OUT.relative_to(ROOT))
+
+
+def dashes(pts, on, off):
+    out, carry, drawing = [], 0.0, True
+    for (ax, ay), (bx, by) in zip(pts[:-1], pts[1:]):
+        seg = math.hypot(bx - ax, by - ay)
+        pos = 0.0
+        while pos < seg:
+            step = min((on if drawing else off) - carry, seg - pos)
+            if drawing:
+                t0, t1 = pos / seg, (pos + step) / seg
+                out.append(((ax + (bx - ax) * t0, ay + (by - ay) * t0), (ax + (bx - ax) * t1, ay + (by - ay) * t1)))
+            pos += step
+            carry += step
+            if carry >= (on if drawing else off) - 1e-9:
+                carry, drawing = 0.0, not drawing
+    return out
+
+
+def offset_line(pts, d):
+    a = np.asarray(pts, float)
+    if len(a) < 2:
+        return pts
+    tang = np.gradient(a, axis=0)
+    nrm = np.column_stack([-tang[:, 1], tang[:, 0]])
+    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True) + 1e-9
+    return [tuple(p) for p in a + nrm * d]
+
+
+if __name__ == "__main__":
+    main()

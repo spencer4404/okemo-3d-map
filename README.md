@@ -5,6 +5,25 @@ Version 1 is a MapLibre GL JS page. Later versions may move to three.js and add 
 
 No Okemo trail-map art or logos are used.
 
+## v2: low-poly game view (`web/v2.html`)
+
+A stylized three.js version: the mountain is cropped to the ski area and shown as a floating
+low-poly board, height exaggerated (1.8x by default, slider 1-3x), runs drawn as white snow with a
+thin difficulty stripe down the middle (dashed for glades, double stripe for expert), about 47k
+instanced pine trees in the woods, static lifts with towers, cables and terminals, floating
+trail and lift names, a minimap and camera presets. No animation yet.
+
+```bash
+python prep/prep_v2.py     # ~15 s, needs data/dem_okemo_2m_utm18n.tif and web/data/*.geojson
+cd web && python -m http.server 8000
+# open http://localhost:8000/v2.html
+```
+
+Outputs in `web/data/v2/`: `heights.bin` (low-poly height grid), `inside.bin` (crop mask),
+`surface.png` (painted ground texture), `trees.bin`, `scene.json` (lifts, trail centerlines, labels).
+Trail widths, stripe width, tree spacing and colors are the `GUESS` constants at the top of
+`prep/prep_v2.py`. Runs are drawn wider than life (30-42 m) so little skiers fit later.
+
 ## Data
 
 | What | Source | License |
