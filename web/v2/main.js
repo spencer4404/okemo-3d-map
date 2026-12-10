@@ -338,31 +338,38 @@ function layoutLabels() {
 let labelsOn = true;
 const v = new THREE.Vector3();
 function updateLabels() {
-  // Keep names off the panel and minimap.
-  const placed = ['panel', 'minimap', 'card'].map((id) => $(id)).filter((e) => !e.hidden)
+  // Keep names off the panels and minimap.
+  const placed = ['panel', 'minimap', 'card', 'nav'].map((id) => $(id)).filter((e) => !e.hidden)
     .map((e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; });
   const W = innerWidth, Hh = innerHeight;
   const camDist = camera.position.distanceTo(controls.target);
+  // Zoomed in, show fewer names so they don't cover the slopes.
+  const maxShown = camDist < 700 ? 8 : camDist < 1600 ? 14 : camDist < 3500 ? 22 : 30;
+  let shown = 0;
   for (const l of labels) {
-    let show = labelsOn;
+    let show = labelsOn && shown < maxShown;
+    let sx = 0, sy = 0, sc = 1;
     if (show) {
       v.copy(l.pos).project(camera);
-      show = v.z < 1 && v.x > -1.1 && v.x < 1.1 && v.y > -1.1 && v.y < 1.1;
+      show = v.z < 1 && v.x > -1.05 && v.x < 1.05 && v.y > -1.05 && v.y < 1.05;
     }
-    let sx = 0, sy = 0;
     if (show) {
       sx = (v.x + 1) / 2 * W; sy = (1 - v.y) / 2 * Hh;
       const d = camera.position.distanceTo(l.pos);
+      // Names shrink as you get closer (like signs seen from above), and vanish right under the camera.
+      sc = THREE.MathUtils.clamp(0.45 + d / 5000, 0.65, 1);
+      if (d < 160) show = false;
       // Far away, only the big ones: lifts and long runs.
       if (d > 4500 && l.kind === 'trail' && l.priority < 900) show = false;
       if (camDist > 6000 && l.kind === 'trail' && l.priority < 1300) show = false;
-      const box = [sx - l.w / 2 - 4, sy - 26, sx + l.w / 2 + 4, sy];
+      const hw = (l.w * sc) / 2 + 6, hh = 26 * sc + 4;
+      const box = [sx - hw, sy - hh - 6, sx + hw, sy];
       if (show && placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) show = false;
-      if (show) placed.push(box);
+      if (show) { placed.push(box); shown++; }
     }
     if (show) {
       l.el.style.display = '';
-      l.el.style.transform = `translate(${(sx - l.w / 2).toFixed(1)}px, ${(sy - 30).toFixed(1)}px)`;
+      l.el.style.transform = `translate(${sx.toFixed(1)}px, ${(sy - 7).toFixed(1)}px) translate(-50%, -100%) scale(${sc.toFixed(3)})`;
     } else if (l.el.style.display !== 'none') {
       l.el.style.display = 'none';
     }
@@ -488,6 +495,99 @@ function stepKeys(dt) {
 }
 
 // ---------------------------------------------------------------------------------------
+// On-screen camera controls (right side), zoom slider and trackpad gestures
+// ---------------------------------------------------------------------------------------
+const UP = new THREE.Vector3(0, 1, 0);
+function camOffset() { return camera.position.clone().sub(controls.target); }
+function setOffset(off) { camera.position.copy(controls.target).add(off); controls.dispatchEvent({ type: 'change' }); }
+function orbitBy(angle) { setOffset(camOffset().applyAxisAngle(UP, angle)); }
+function tiltBy(dPhi) {
+  const sph = new THREE.Spherical().setFromVector3(camOffset());
+  sph.phi = THREE.MathUtils.clamp(sph.phi + dPhi, 0.08, controls.maxPolarAngle);
+  setOffset(new THREE.Vector3().setFromSpherical(sph));
+}
+function setDistance(d) {
+  setOffset(camOffset().setLength(THREE.MathUtils.clamp(d, controls.minDistance, controls.maxDistance)));
+}
+function panBy(forward, right) { // metres on the ground, camera-relative
+  const fwd = controls.target.clone().sub(camera.position).setY(0).normalize();
+  const rgt = new THREE.Vector3(-fwd.z, 0, fwd.x);
+  const mv = fwd.multiplyScalar(forward).addScaledVector(rgt, right);
+  controls.target.add(mv); camera.position.add(mv);
+  controls.dispatchEvent({ type: 'change' });
+}
+const heading = () => { const f = controls.target.clone().sub(camera.position); return Math.atan2(f.x, -f.z); };
+
+// Press and hold a button to keep moving; a quick tap gives a small step.
+const held = new Set();
+const NAV = {
+  rotL: (dt) => orbitBy(-0.9 * dt), rotR: (dt) => orbitBy(0.9 * dt),
+  tiltUp: (dt) => tiltBy(-0.7 * dt), tiltDown: (dt) => tiltBy(0.7 * dt),
+  zoomIn: (dt) => setDistance(camera.position.distanceTo(controls.target) * Math.exp(-1.6 * dt)),
+  zoomOut: (dt) => setDistance(camera.position.distanceTo(controls.target) * Math.exp(1.6 * dt)),
+  panF: (dt) => panBy(camera.position.distanceTo(controls.target) * 0.7 * dt, 0),
+  panB: (dt) => panBy(-camera.position.distanceTo(controls.target) * 0.7 * dt, 0),
+  panL: (dt) => panBy(0, -camera.position.distanceTo(controls.target) * 0.7 * dt),
+  panR: (dt) => panBy(0, camera.position.distanceTo(controls.target) * 0.7 * dt),
+};
+for (const b of document.querySelectorAll('#nav [data-act]')) {
+  const act = b.dataset.act;
+  const stop = () => { held.delete(act); b.classList.remove('held'); };
+  b.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    anim = null;
+    b.setPointerCapture(e.pointerId);
+    held.add(act); b.classList.add('held');
+    NAV[act](0.12);
+  });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, stop);
+}
+function stepNav(dt) { for (const act of held) NAV[act](dt); }
+
+$('compass').addEventListener('click', () => {
+  const off = camOffset().applyAxisAngle(UP, heading()); // turn so we look north
+  flyTo(controls.target.clone(), 0, controls.target.clone().add(off));
+});
+$('home').addEventListener('click', () => { const p = viewPose(VIEWS[0]); flyTo(p.target, VIEWS[0].dist, p.pos); });
+
+// Zoom slider: log scale, right/up = closer.
+const zoomEl = $('zoom');
+const zMin = Math.log(controls.minDistance), zMax = Math.log(controls.maxDistance);
+const distToSlider = (d) => Math.round((1 - (Math.log(d) - zMin) / (zMax - zMin)) * 1000);
+let zoomDragging = false;
+zoomEl.addEventListener('pointerdown', () => { zoomDragging = true; anim = null; });
+addEventListener('pointerup', () => { zoomDragging = false; });
+zoomEl.addEventListener('input', () => setDistance(Math.exp(zMax - (Number(zoomEl.value) / 1000) * (zMax - zMin))));
+function syncNav() {
+  $('compass').querySelector('.needle').style.transform = `rotate(${(-heading() * 180 / Math.PI).toFixed(1)}deg)`;
+  if (!zoomDragging) zoomEl.value = distToSlider(camera.position.distanceTo(controls.target));
+}
+
+// Trackpad gestures: two-finger scroll moves, pinch zooms, Shift + scroll turns and tilts.
+const trackpadEl = $('trackpad');
+trackpadEl.checked = /Mac|iPad/.test(navigator.platform || navigator.userAgent);
+const setHelp = () => { $('helpMouse').hidden = trackpadEl.checked; $('helpPad').hidden = !trackpadEl.checked; };
+trackpadEl.addEventListener('change', setHelp);
+setHelp();
+document.body.addEventListener('wheel', (e) => {
+  if (!trackpadEl.checked || e.target !== canvas) return;
+  e.preventDefault();
+  e.stopPropagation(); // keep MapControls' scroll-to-zoom out of it
+  anim = null;
+  const unit = e.deltaMode === 1 ? 16 : 1;
+  const dx = e.deltaX * unit, dy = e.deltaY * unit;
+  const dist = camera.position.distanceTo(controls.target);
+  if (e.ctrlKey) {          // pinch (macOS reports it as ctrl + wheel)
+    setDistance(dist * Math.exp(dy * 0.01));
+  } else if (e.shiftKey) {  // turn and tilt
+    orbitBy(-(dx || 0) * 0.004);
+    tiltBy(dy * 0.003);
+  } else {                  // move over the ground
+    panBy(-dy * dist * 0.0012, dx * dist * 0.0012);
+  }
+}, { capture: true, passive: false });
+
+// ---------------------------------------------------------------------------------------
 // Minimap
 // ---------------------------------------------------------------------------------------
 const mini = $('minimap');
@@ -577,10 +677,12 @@ renderer.setAnimationLoop((now) => {
   last = now;
   stepAnim(now);
   stepKeys(dt);
+  stepNav(dt);
   controls.update();
   renderer.render(scene, camera);
   updateLabels();
   drawMinimap();
+  syncNav();
 });
 status('');
 window.okemo = { THREE, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose };

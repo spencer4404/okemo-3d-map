@@ -35,13 +35,38 @@
       <li><i class="ic dblack"><b></b><b></b></i>Expert</li>
       <li><i class="ic lift"></i>Lift</li>
     </ul>
-    <p class="help">Drag to move, right-drag (or two fingers) to turn and tilt, scroll to zoom.
-      WASD / arrow keys also move. Click a name for details.</p>
+    <label class="row check"><input id="trackpad" type="checkbox"> Trackpad gestures</label>
+    <p class="help" id="helpMouse">Drag to move, right-drag or Shift+drag to turn and tilt, scroll to zoom.
+      WASD / arrow keys move, Q / E turn. Click a name for details.</p>
+    <p class="help" id="helpPad" hidden>Two-finger scroll to move, pinch to zoom, Shift + two-finger scroll
+      to turn and tilt. Click-drag also moves. Click a name for details.</p>
     <p class="help"><a href="index.html">Open the lidar map (v1)</a></p>
     <p id="status" class="status">Loading the mountain…</p>
   </aside>
 
   <div id="card" hidden></div>
+
+  <nav id="nav" aria-label="Camera controls">
+    <button id="compass" class="compass" title="Face north"><span class="needle"><i></i></span><b>N</b></button>
+    <div class="pair">
+      <button data-act="rotL" title="Turn left">⟲</button>
+      <button data-act="rotR" title="Turn right">⟳</button>
+    </div>
+    <div class="pair tilt">
+      <button data-act="tiltUp" title="Tilt up (look down)">⌃</button>
+      <button data-act="tiltDown" title="Tilt down (look across)">⌄</button>
+    </div>
+    <div class="pad">
+      <span></span><button data-act="panF" title="Move forward">▲</button><span></span>
+      <button data-act="panL" title="Move left">◀</button><button id="home" title="Whole mountain">⌂</button><button data-act="panR" title="Move right">▶</button>
+      <span></span><button data-act="panB" title="Move back">▼</button><span></span>
+    </div>
+    <div class="zoom">
+      <button data-act="zoomIn" title="Zoom in">+</button>
+      <input id="zoom" type="range" min="0" max="1000" value="300" aria-label="Zoom" title="Zoom">
+      <button data-act="zoomOut" title="Zoom out">−</button>
+    </div>
+  </nav>
   <canvas id="minimap" width="180" height="240" title="Click to jump there"></canvas>
   <p id="credit">Elevation: USGS 3DEP lidar · Runs and lifts: © OpenStreetMap contributors</p>
 

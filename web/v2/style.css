@@ -57,7 +57,7 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
 .status { font-size: 12px; color: #b0441d; margin: 4px 0 0; min-height: 1em; }
 
 #card {
-  position: fixed; top: 14px; right: 14px; width: 230px; padding: 12px 14px;
+  position: fixed; top: 14px; right: 96px; width: 230px; padding: 12px 14px;
   background: rgba(255, 255, 255, 0.95); border-radius: 16px; box-shadow: 0 6px 20px rgba(20, 50, 80, 0.2);
   font-size: 13px;
 }
@@ -73,6 +73,44 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
   cursor: crosshair;
 }
 #credit { position: fixed; right: 14px; bottom: 4px; margin: 0; font-size: 10px; color: #4d6275; }
+
+/* Camera controls, right side */
+#nav {
+  position: fixed; top: 14px; right: 14px; width: 70px; padding: 8px 6px 10px;
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  background: rgba(255, 255, 255, 0.9); border-radius: 18px; box-shadow: 0 6px 20px rgba(20, 50, 80, 0.2);
+  user-select: none; -webkit-user-select: none; touch-action: none;
+}
+#nav button {
+  border: 0; background: #e3eef9; color: #1d4e7a; font: inherit; font-weight: 700; cursor: pointer;
+  border-radius: 10px; width: 26px; height: 26px; padding: 0; font-size: 15px; line-height: 26px;
+}
+#nav button:hover { background: #cfe2f5; }
+#nav button.held { background: #2a7bd1; color: #fff; }
+#nav .pair { display: flex; gap: 6px; }
+#nav .pair.tilt button { font-size: 18px; line-height: 30px; }
+#nav .pad { display: grid; grid-template-columns: repeat(3, 19px); gap: 2px; }
+#nav .pad button { width: 19px; height: 19px; font-size: 9px; line-height: 19px; border-radius: 6px; }
+#nav .pad #home { font-size: 12px; }
+#nav .compass {
+  position: relative; width: 52px; height: 52px; border-radius: 50%; background: #f4f8fb;
+  box-shadow: inset 0 0 0 2px #cfe2f5;
+}
+#nav .compass b { position: absolute; top: 2px; left: 0; right: 0; font-size: 10px; color: #c8372d; }
+#nav .needle { position: absolute; inset: 0; display: block; }
+#nav .needle i {
+  position: absolute; left: 50%; top: 50%; width: 0; height: 0; margin: -16px 0 0 -6px;
+  border: 6px solid transparent; border-bottom: 16px solid #c8372d; border-top: 0;
+}
+#nav .needle i::after {
+  content: ""; position: absolute; left: -6px; top: 16px;
+  border: 6px solid transparent; border-top: 16px solid #9fb3c4; border-bottom: 0;
+}
+#nav .zoom { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+#nav .zoom input {
+  writing-mode: vertical-lr; direction: rtl; width: 22px; height: 150px; margin: 0;
+  accent-color: #2a7bd1; cursor: pointer;
+}
 
 @media (max-width: 700px) {
   #panel { width: auto; right: 14px; padding: 10px 12px; }
