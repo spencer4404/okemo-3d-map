@@ -809,15 +809,15 @@ function drawMinimap() {
     L.path.forEach(([x, z], i) => mctx[i ? 'lineTo' : 'moveTo'](mm.ox + x * mm.s, mm.oz + z * mm.s));
     mctx.stroke();
   }
-  // view wedge
+  // View cone: starts at the focus dot and opens in the direction you're looking; the dot sits on top.
   const t = controls.target, c = camera.position;
   const tx = mm.ox + t.x * mm.s, tz = mm.oz + t.z * mm.s;
   const yaw = Math.atan2(t.x - c.x, t.z - c.z);
-  const r = 26, spread = 0.45;
+  const r = 30, spread = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.aspect);
   mctx.fillStyle = 'rgba(42,123,209,0.25)'; mctx.strokeStyle = '#2a7bd1'; mctx.lineWidth = 1.5;
-  mctx.beginPath(); mctx.moveTo(tx - Math.sin(yaw) * 12, tz - Math.cos(yaw) * 12);
-  mctx.lineTo(tx - Math.sin(yaw) * 12 + Math.sin(yaw - spread) * r, tz - Math.cos(yaw) * 12 + Math.cos(yaw - spread) * r);
-  mctx.lineTo(tx - Math.sin(yaw) * 12 + Math.sin(yaw + spread) * r, tz - Math.cos(yaw) * 12 + Math.cos(yaw + spread) * r);
+  mctx.beginPath(); mctx.moveTo(tx, tz);
+  mctx.lineTo(tx + Math.sin(yaw - spread) * r, tz + Math.cos(yaw - spread) * r);
+  mctx.lineTo(tx + Math.sin(yaw + spread) * r, tz + Math.cos(yaw + spread) * r);
   mctx.closePath(); mctx.fill(); mctx.stroke();
   mctx.fillStyle = '#2a7bd1'; mctx.beginPath(); mctx.arc(tx, tz, 4, 0, Math.PI * 2); mctx.fill();
   mctx.strokeStyle = '#fff'; mctx.lineWidth = 1.5; mctx.stroke();

@@ -482,8 +482,10 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
         _seg_min(glade if gl else snow, [t["xy"]], x0, y1, s, offset=w / 2)
         d = p.get("difficulty") if p.get("difficulty") in stripe else "unknown"
         if gl:  # dashed stripe: distance to the dashes
+            # Glades always get a single dashed line (the double-black style would outline each
+            # dash and look hollow), drawn black for expert glades too.
             segs = dashes([tuple(q) for q in t["xy"]], 14.0, 10.0)
-            _seg_min(stripe[d], [np.array(sg) for sg in segs], x0, y1, s)
+            _seg_min(stripe["black" if d == "double_black" else d], [np.array(sg) for sg in segs], x0, y1, s)
         else:
             _seg_min(stripe[d], [t["xy"]], x0, y1, s)
     for l in L:
