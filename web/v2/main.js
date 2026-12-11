@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { MapControls } from 'three/addons/controls/MapControls.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { createTrailLabels } from './trail-labels.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $('status').textContent = msg || ''; };
@@ -455,18 +456,25 @@ function layoutLabels() {
   for (const l of labels) l.pos.set(l.at[0], groundY(l.at[0], l.at[1]) + (l.kind === 'lift' ? 34 : 20), l.at[1]);
 }
 let labelsOn = true;
+let trailLabels = null; // names painted along the trails when zoomed in (trail-labels.js), set up below
 const v = new THREE.Vector3();
 function updateLabels() {
   // Keep names off the panels and minimap.
-  const placed = ['panel', 'minimap', 'card', 'nav'].map((id) => $(id)).filter((e) => !e.hidden)
+  const ui = ['panel', 'minimap', 'card', 'nav'].map((id) => $(id)).filter((e) => !e.hidden)
     .map((e) => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; });
+  const placed = ui.slice();
   const W = innerWidth, Hh = innerHeight;
   const camDist = camera.position.distanceTo(controls.target);
   // Zoomed in, show fewer names so they don't cover the slopes.
   const maxShown = camDist < 700 ? 8 : camDist < 1600 ? 14 : camDist < 3500 ? 22 : 30;
   let shown = 0;
+  trailLabels.begin();
   for (const l of labels) {
-    let show = labelsOn && shown < maxShown && camera.position.y > controls.target.y;
+    // Zoomed in, trail names slide down onto their trail (t: 0 floating .. 1 on the trail).
+    const above = camera.position.y > controls.target.y;
+    const rb = l.kind === 'trail' ? trailLabels.place(l, placed, ui, labelsOn && above, W, Hh) : { t: 0, screen: null };
+    if (rb.t >= 1) { if (l.el.style.display !== 'none') l.el.style.display = 'none'; continue; }
+    let show = labelsOn && above && (shown < maxShown || rb.t > 0);
     let sx = 0, sy = 0, sc = 1;
     if (show) {
       v.copy(l.pos).project(camera);
@@ -477,17 +485,24 @@ function updateLabels() {
       const d = camera.position.distanceTo(l.pos);
       // Names shrink as you get closer (like signs seen from above), and vanish right under the camera.
       sc = THREE.MathUtils.clamp(0.45 + d / 5000, 0.65, 1);
-      if (d < 160) show = false;
+      if (d < 160 && !rb.t) show = false;
       // Far away, only the big ones: lifts and long runs.
       if (d > 4500 && l.kind === 'trail' && l.priority < 900) show = false;
       if (camDist > 6000 && l.kind === 'trail' && l.priority < 1300) show = false;
       const hw = (l.w * sc) / 2 + 6, hh = 26 * sc + 4;
       const box = [sx - hw, sy - hh - 6, sx + hw, sy];
-      if (show && placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) show = false;
-      if (show) { placed.push(box); shown++; }
+      if (!rb.t && show && placed.some((b) => box[0] < b[2] && box[2] > b[0] && box[1] < b[3] && box[3] > b[1])) show = false;
+      if (show && !rb.t) { placed.push(box); shown++; }
+    }
+    if (show && rb.t > 0 && rb.screen) {
+      // Sliding onto the trail: glide from the floating spot to the ribbon's centre and fade out.
+      const e = rb.t * rb.t * (3 - 2 * rb.t);
+      sx += (rb.screen[0] - sx) * e;
+      sy += (rb.screen[1] + 13 * sc - sy) * e; // the tag's tip points down, so aim its middle at the trail
     }
     if (show) {
       l.el.style.display = '';
+      l.el.style.opacity = rb.t > 0 ? (1 - rb.t).toFixed(3) : '';
       l.el.style.transform = `translate(${sx.toFixed(1)}px, ${(sy - 7).toFixed(1)}px) translate(-50%, -100%) scale(${sc.toFixed(3)})`;
     } else if (l.el.style.display !== 'none') {
       l.el.style.display = 'none';
@@ -500,7 +515,7 @@ const M2FT = 3.28084;
 const ft = (m) => (m == null ? '–' : `${Math.round(m * M2FT).toLocaleString()} ft`);
 const DIFF = { green: 'Easier', blue: 'More difficult', black: 'Most difficult', double_black: 'Expert', unknown: 'Not rated' };
 const LIFT_TYPE = { chair_lift: 'Chairlift', 't-bar': 'T-bar', magic_carpet: 'Carpet' };
-function showCard(l) {
+function showCard(l, at) { // at: where to fly to (defaults to the name's anchor)
   const p = l.info || {};
   const rows = l.kind === 'lift'
     ? [['Type', `${LIFT_TYPE[p.type] || p.type}${p.seats ? ` (${p.seats} seats)` : ''}`], ['Length', ft(p.length_m)], ['Vertical', ft(p.vertical_m)]]
@@ -510,7 +525,7 @@ function showCard(l) {
     rows.map(([k, val]) => `<tr><td>${k}</td><td>${val}</td></tr>`).join('')}</table>`;
   card.hidden = false;
   card.querySelector('.x').onclick = () => { card.hidden = true; };
-  flyTo(l.pos, Math.min(camera.position.distanceTo(controls.target), 1400));
+  flyTo(at || l.pos, Math.min(camera.position.distanceTo(controls.target), 1400));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -818,6 +833,9 @@ addEventListener('resize', () => {
   controls.update();
 }
 
+trailLabels = createTrailLabels({ scene, camera, controls, canvas, sceneData, groundY, onPick: showCard });
+trailLabels.install();
+
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.1, (now - last) / 1000);
@@ -832,4 +850,4 @@ renderer.setAnimationLoop((now) => {
   syncNav();
 });
 status('');
-window.okemo = { THREE, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose };
+window.okemo = { THREE, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels };
