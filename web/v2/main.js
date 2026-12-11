@@ -152,7 +152,7 @@ terrainMat.onBeforeCompile = (sh) => {
       vec2 tex = vMapUv * sdfSize;
       float tpp = max(length(dFdx(tex)), length(dFdy(tex)));   // distance-field texels per pixel
       float near = 1.0 - smoothstep(0.7, 1.4, tpp);
-      if (near > 0.0) {
+      {
         vec3 sa = (texture2D(sdfA, vMapUv).rgb * 255.0 - 128.0) * (uRange / 127.0); // snow, glade, lift
         vec3 sb = texture2D(sdfB, vMapUv).rgb * (2.0 * uRange);                      // green, blue, black
         vec2 sc = texture2D(sdfC, vMapUv).rg * (2.0 * uRange);                       // double black, unknown
@@ -196,7 +196,6 @@ walls.castShadow = true;
 scene.add(walls);
 
 // Underside: a copy of the surface hung SKIRT metres lower, so the board is a solid slab.
-// It carries a debossed siannantuono.com mark (Spencer's branding), read from below.
 const underGeo = new THREE.BufferGeometry();
 const uPos = new Float32Array(nV * 3);
 const uUv = new Float32Array(nV * 2);
@@ -218,35 +217,9 @@ underGeo.setAttribute('position', new THREE.BufferAttribute(uPos, 3));
 underGeo.setAttribute('uv', new THREE.BufferAttribute(uUv, 2));
 underGeo.setIndex(underIdx);
 
-function watermarkTextures() {
-  // Text along the board's long (north-south) axis, as a colour map plus a bump map for the deboss.
-  const cw = 1024, ch = 1400;
-  const make = (draw) => { const c = document.createElement('canvas'); c.width = cw; c.height = ch; draw(c.getContext('2d')); return c; };
-  const text = (g, fill, blur) => {
-    g.save();
-    g.translate(cw * 0.36, ch / 2); g.rotate(Math.PI / 2); // on the wide part of the board
-    g.font = '700 120px "Trebuchet MS", "Segoe UI", system-ui, sans-serif';
-    g.textAlign = 'center'; g.textBaseline = 'middle';
-    g.filter = blur ? `blur(${blur}px)` : 'none';
-    g.fillStyle = fill; g.fillText('siannantuono.com', 0, 0);
-    g.restore();
-  };
-  const colorCanvas = make((g) => {
-    g.fillStyle = '#5a4230'; g.fillRect(0, 0, cw, ch);
-    text(g, '#3f2e21', 0);
-  });
-  const bumpCanvas = make((g) => {
-    g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
-    text(g, '#000', 3);
-  });
-  const map = new THREE.CanvasTexture(colorCanvas); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = maxAniso;
-  const bump = new THREE.CanvasTexture(bumpCanvas); bump.anisotropy = maxAniso;
-  return { map, bump };
-}
-const wm = watermarkTextures();
-const under = new THREE.Mesh(underGeo, new THREE.MeshLambertMaterial({ map: wm.map, bumpMap: wm.bump, bumpScale: 6, flatShading: true }));
+const under = new THREE.Mesh(underGeo, new THREE.MeshLambertMaterial({ color: '#5a4230', flatShading: true }));
 scene.add(under);
-// Soft light from below so the underside and the deboss are readable.
+// Soft light from below so the underside isn't pitch black.
 const fill = new THREE.DirectionalLight('#fff1dd', 1.1);
 fill.position.set(1500, -3000, 2000);
 scene.add(fill);
@@ -355,7 +328,7 @@ function hut(pos, dir, size, roofColor) {
   const [w, h, d] = size;
   const yaw = Math.atan2(dir.x, dir.z);
   const body = new THREE.BoxGeometry(w, h, d).translate(0, h / 2, 0);
-  const roof = new THREE.ConeGeometry(Math.hypot(w, d) / 2 * 1.08, h * 0.6, 4).rotateY(Math.PI / 4)
+  const roof = new THREE.ConeGeometry(Math.max(w, d) / 2 * Math.SQRT2 * 1.08, h * 0.6, 4).rotateY(Math.PI / 4)
     .scale(w / Math.max(w, d), 1, d / Math.max(w, d)).translate(0, h + h * 0.3, 0);
   const g = new THREE.Group();
   const mb = new THREE.Mesh(body, MAT.wall), mr = new THREE.Mesh(roof, roofColor || MAT.roof);
@@ -366,6 +339,7 @@ function hut(pos, dir, size, roofColor) {
 }
 
 function layoutLifts() {
+  liftGroup.traverse((o) => o.geometry?.dispose()); // materials are shared and kept
   liftGroup.clear();
   world.lifts = [];
   const steel = [], cables = [], belts = [];
@@ -432,7 +406,12 @@ const ICON = { green: 'green', blue: 'blue', black: 'black', double_black: 'dbla
 const iconHtml = (kind) => (kind === 'dblack' ? '<i class="ic dblack"><b></b><b></b></i>' : `<i class="ic ${kind}"></i>`);
 const labels = [];
 for (const l of sceneData.labels) {
-  const trail = sceneData.trails.find((t) => t.name === l.name);
+  // A run is often several OSM pieces: total their length and drop, rate it by the longest piece.
+  const pieces = sceneData.trails.filter((t) => t.name === l.name);
+  const longest = pieces.reduce((a, b) => ((b.length_m || 0) > (a.length_m || 0) ? b : a), pieces[0] || {});
+  const trail = { ...longest,
+    length_m: pieces.reduce((acc, t) => acc + (t.length_m || 0), 0) || null,
+    vertical_m: pieces.reduce((acc, t) => acc + (t.vertical_m || 0), 0) || null };
   labels.push({ name: l.name, kind: 'trail', icon: ICON[l.difficulty] || 'unknown', at: l.at, priority: l.priority, info: trail });
 }
 for (const L of sceneData.lifts) {
@@ -525,7 +504,8 @@ function showCard(l, at) { // at: where to fly to (defaults to the name's anchor
     rows.map(([k, val]) => `<tr><td>${k}</td><td>${val}</td></tr>`).join('')}</table>`;
   card.hidden = false;
   card.querySelector('.x').onclick = () => { card.hidden = true; };
-  flyTo(at || l.pos, Math.min(camera.position.distanceTo(controls.target), 1400));
+  const dest = at || l.pos;
+  flyTo(new THREE.Vector3(dest.x, groundY(dest.x, dest.z), dest.z), Math.min(camera.position.distanceTo(controls.target), 1400));
 }
 
 // ---------------------------------------------------------------------------------------
@@ -543,24 +523,33 @@ controls.zoomToCursor = true;
 // "Underside" mode lets the camera go below the board to see its base.
 let underMode = false;
 const NORMAL_POLAR = THREE.MathUtils.degToRad(80);
+const UNDER_POLAR = THREE.MathUtils.degToRad(178);
 function setUnder(on) {
   underMode = on;
-  controls.maxPolarAngle = on ? THREE.MathUtils.degToRad(178) : NORMAL_POLAR;
+  // Always followed by a flight. When leaving, the wide range stays until that flight lands
+  // (stepAnim calls settlePolar), so the camera doesn't snap up in one frame.
+  controls.maxPolarAngle = UNDER_POLAR;
 }
+function settlePolar() { if (!underMode) controls.maxPolarAngle = NORMAL_POLAR; }
 const half = { x: ((G.nx - 1) * G.cell) / 2, z: ((G.ny - 1) * G.cell) / 2 };
 // Keep the focus point on the board and resting on the ground, so the camera glides
 // up and down the mountain as you pan.
 controls.addEventListener('change', () => {
   const t = controls.target;
   const cx = THREE.MathUtils.clamp(t.x, -half.x, half.x), cz = THREE.MathUtils.clamp(t.z, -half.z, half.z);
-  const dy = underMode ? 0 : groundY(cx, cz) - t.y;
   const dx = cx - t.x, dz = cz - t.z;
-  if (Math.abs(dy) > 0.01 || dx || dz) {
-    const step = new THREE.Vector3(dx, dy * 0.25, dz);
-    t.add(step);
-    camera.position.add(step);
+  if (dx || dz) {
+    t.x += dx; t.z += dz;
+    camera.position.x += dx; camera.position.z += dz;
   }
 });
+// Every frame, ease the focus point onto the ground so it never hangs in the air.
+function followGround(dt) {
+  if (underMode || anim) return;
+  const t = controls.target;
+  const dy = (groundY(t.x, t.z) - t.y) * Math.min(1, dt * 6);
+  if (Math.abs(dy) > 0.001) { t.y += dy; camera.position.y += dy; }
+}
 
 // Summit and a few bases, found from the data (lift names are OSM's).
 let summit = { x: 0, z: 0, h: -1 };
@@ -592,10 +581,16 @@ function viewPose(vw) {
 }
 let anim = null;
 function flyTo(target, dist, pos) {
-  const fromT = controls.target.clone(), fromP = camera.position.clone();
-  const toT = target.clone();
-  const toP = pos || toT.clone().add(camera.position.clone().sub(controls.target).setLength(dist));
-  anim = { t0: performance.now(), dur: 1200, fromT, fromP, toT, toP };
+  // Interpolate the camera around the moving focus point (turn, tilt, log distance), so long
+  // turns sweep around instead of cutting straight across and swooping overhead.
+  zoomGoal = null;
+  const fromT = controls.target.clone(), toT = target.clone();
+  const fromS = new THREE.Spherical().setFromVector3(camera.position.clone().sub(fromT));
+  const toOff = pos ? pos.clone().sub(toT) : camera.position.clone().sub(controls.target).setLength(dist);
+  const toS = new THREE.Spherical().setFromVector3(toOff);
+  let dTheta = toS.theta - fromS.theta;
+  dTheta = Math.atan2(Math.sin(dTheta), Math.cos(dTheta)); // shortest way round
+  anim = { t0: performance.now(), dur: 1200, fromT, toT, fromS, toS, dTheta };
 }
 for (const vw of VIEWS) {
   const b = document.createElement('button');
@@ -608,15 +603,27 @@ function stepAnim(now) {
   const k = Math.min(1, (now - anim.t0) / anim.dur);
   const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
   controls.target.lerpVectors(anim.fromT, anim.toT, e);
-  camera.position.lerpVectors(anim.fromP, anim.toP, e);
-  if (k >= 1) anim = null;
+  const sp = new THREE.Spherical(
+    Math.exp(Math.log(anim.fromS.radius) + (Math.log(anim.toS.radius) - Math.log(anim.fromS.radius)) * e),
+    anim.fromS.phi + (anim.toS.phi - anim.fromS.phi) * e,
+    anim.fromS.theta + anim.dTheta * e);
+  camera.position.copy(controls.target).add(new THREE.Vector3().setFromSpherical(sp));
+  if (k >= 1) { anim = null; settlePolar(); }
 }
-canvas.addEventListener('pointerdown', () => { anim = null; });
+canvas.addEventListener('pointerdown', () => { anim = null; settlePolar(); });
 
 // Keyboard: WASD / arrows to move, Q/E to turn.
 const keys = new Set();
-addEventListener('keydown', (e) => { if (!e.target.closest('input')) keys.add(e.key.toLowerCase()); });
-addEventListener('keyup', (e) => keys.delete(e.key.toLowerCase()));
+const MOVE_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
+addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) { keys.clear(); return; } // shortcuts (Cmd+S etc.) never send keyup
+  if (e.target instanceof Element && e.target.closest('input, textarea, select')) return;
+  const k = e.key.toLowerCase();
+  if (MOVE_KEYS.has(k)) keys.add(k);
+});
+addEventListener('keyup', (e) => { keys.delete(e.key.toLowerCase()); if (e.key === 'Meta') keys.clear(); });
+addEventListener('blur', () => keys.clear());
+document.addEventListener('visibilitychange', () => keys.clear());
 function stepKeys(dt) {
   if (!keys.size) return;
   const fwd = controls.target.clone().sub(camera.position).setY(0).normalize();
@@ -730,15 +737,30 @@ trackpadEl.checked = /Mac|iPad/.test(navigator.platform || navigator.userAgent);
 const setHelp = () => { $('helpMouse').hidden = trackpadEl.checked; $('helpPad').hidden = !trackpadEl.checked; };
 trackpadEl.addEventListener('change', setHelp);
 setHelp();
-document.body.addEventListener('wheel', (e) => {
-  if (!trackpadEl.checked || e.target !== canvas) return;
+const overMap = (el) => el === canvas || (el instanceof Element && !!el.closest('#labels'));
+document.addEventListener('wheel', (e) => {
+  if (e.ctrlKey) e.preventDefault(); // pinch never zooms the whole page (that made it blurry)
+  if (!overMap(e.target)) return;    // panel, nav, minimap and card scroll normally
+  if (!trackpadEl.checked) {
+    // Mouse mode: MapControls zooms, but only for wheel events on the canvas itself. A floating
+    // name sliding under a still cursor used to swallow the scroll; hand those to the canvas.
+    if (e.target !== canvas) {
+      e.preventDefault();
+      e.stopPropagation();
+      canvas.dispatchEvent(new WheelEvent('wheel', {
+        deltaX: e.deltaX, deltaY: e.deltaY, deltaMode: e.deltaMode, clientX: e.clientX, clientY: e.clientY,
+        ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, bubbles: true, cancelable: true }));
+    }
+    return;
+  }
   e.preventDefault();
   e.stopPropagation(); // keep MapControls' scroll-to-zoom out of it
   anim = null;
+  zoomGoal = null;
   const unit = e.deltaMode === 1 ? 16 : 1;
   const dx = e.deltaX * unit, dy = e.deltaY * unit;
   const dist = camera.position.distanceTo(controls.target);
-  if (e.ctrlKey) {          // pinch (macOS reports it as ctrl + wheel)
+  if (e.ctrlKey) {          // pinch (Chrome and Firefox on macOS report it as ctrl + wheel)
     setDistance(dist * Math.exp(dy * 0.01));
   } else if (e.shiftKey) {  // turn and tilt
     orbitBy(-(dx || 0) * 0.004);
@@ -747,6 +769,17 @@ document.body.addEventListener('wheel', (e) => {
     panBy(-dy * dist * 0.0012, dx * dist * 0.0012);
   }
 }, { capture: true, passive: false });
+// Safari reports trackpad pinch as gesture events instead.
+let gestureDist = null;
+document.addEventListener('gesturestart', (e) => {
+  e.preventDefault();
+  gestureDist = overMap(e.target) ? camera.position.distanceTo(controls.target) : null;
+});
+document.addEventListener('gesturechange', (e) => {
+  e.preventDefault();
+  if (gestureDist && e.scale) { anim = null; zoomGoal = null; setDistance(gestureDist / e.scale); }
+});
+document.addEventListener('gestureend', (e) => { e.preventDefault(); gestureDist = null; });
 
 // ---------------------------------------------------------------------------------------
 // Minimap
@@ -754,13 +787,20 @@ document.body.addEventListener('wheel', (e) => {
 const mini = $('minimap');
 const mctx = mini.getContext('2d');
 const miniImg = surfaceTex.image;
+const MW = 180, MH = 240; // drawing units; the canvas backing store follows the pixel density
+function sizeMinimap() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  mini.width = MW * dpr; mini.height = MH * dpr;
+  mctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+sizeMinimap();
 const mm = (() => {
-  const pad = 8, W = mini.width - pad * 2, Hh = mini.height - pad * 2;
+  const pad = 8, W = MW - pad * 2, Hh = MH - pad * 2;
   const s = Math.min(W / (half.x * 2), Hh / (half.z * 2));
-  return { s, ox: mini.width / 2, oz: mini.height / 2 };
+  return { s, ox: MW / 2, oz: MH / 2 };
 })();
 function drawMinimap() {
-  mctx.clearRect(0, 0, mini.width, mini.height);
+  mctx.clearRect(0, 0, MW, MH);
   const w = half.x * 2 * mm.s, h = half.z * 2 * mm.s;
   mctx.drawImage(miniImg, mm.ox - w / 2, mm.oz - h / 2, w, h);
   for (const L of sceneData.lifts) {
@@ -784,8 +824,8 @@ function drawMinimap() {
 }
 mini.addEventListener('click', (e) => {
   const r = mini.getBoundingClientRect();
-  const x = ((e.clientX - r.left) * (mini.width / r.width) - mm.ox) / mm.s;
-  const z = ((e.clientY - r.top) * (mini.height / r.height) - mm.oz) / mm.s;
+  const x = ((e.clientX - r.left) * (MW / r.width) - mm.ox) / mm.s;
+  const z = ((e.clientY - r.top) * (MH / r.height) - mm.oz) / mm.s;
   flyTo(new THREE.Vector3(x, groundY(x, z), z), camera.position.distanceTo(controls.target));
 });
 
@@ -800,20 +840,34 @@ function layoutAll() {
 }
 layoutAll();
 
+let pendingExag = null;
 $('exag').addEventListener('input', (e) => {
+  pendingExag = Number(e.target.value);
+  $('exagVal').textContent = `${pendingExag.toFixed(1)}×`;
+});
+function applyExag() { // rebuilding 50k trees is heavy, so at most once per frame
+  if (pendingExag == null || pendingExag === exag) { pendingExag = null; return; }
   const old = exag;
-  exag = Number(e.target.value);
-  $('exagVal').textContent = `${exag.toFixed(1)}×`;
+  exag = pendingExag;
+  pendingExag = null;
   layoutAll();
   const t = controls.target;
-  const dy = t.y * (exag / old - 1);
+  const dy = underMode ? -SKIRT * (Math.sqrt(exag) - Math.sqrt(old)) : t.y * (exag / old - 1);
   t.y += dy; camera.position.y += dy;
-});
+}
 $('trees').addEventListener('change', (e) => { trees.visible = e.target.checked; });
 $('labelsOn').addEventListener('change', (e) => { labelsOn = e.target.checked; });
 
+function watchDpr() { // fires when the window moves to a screen with a different pixel density
+  matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => {
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    sizeMinimap();
+    watchDpr();
+  }, { once: true });
+}
+watchDpr();
 addEventListener('resize', () => {
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // e.g. moved to another monitor
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
@@ -827,6 +881,7 @@ addEventListener('resize', () => {
   // Allow ?view=<n> for screenshots / sharing a viewpoint.
   const qv = new URLSearchParams(location.search).get('view');
   if (qv != null && VIEWS[Number(qv)]) {
+    setUnder(!!VIEWS[Number(qv)].under);
     const p2 = viewPose(VIEWS[Number(qv)]);
     controls.target.copy(p2.target); camera.position.copy(p2.pos);
   }
@@ -840,7 +895,9 @@ let last = performance.now();
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
+  applyExag();
   stepAnim(now);
+  followGround(dt);
   stepKeys(dt);
   stepNav(dt, now);
   controls.update();
@@ -850,4 +907,4 @@ renderer.setAnimationLoop((now) => {
   syncNav();
 });
 status('');
-window.okemo = { THREE, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels };
+window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels };

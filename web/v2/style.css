@@ -35,6 +35,7 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
 
 #panel {
   position: fixed; top: 14px; left: 14px; width: 244px; padding: 14px 16px;
+  max-height: calc(100vh - 60px); overflow: auto;
   background: rgba(255, 255, 255, 0.9); border-radius: 18px;
   box-shadow: 0 6px 20px rgba(20, 50, 80, 0.2); backdrop-filter: blur(6px);
 }
@@ -116,8 +117,30 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
   accent-color: #2a7bd1; cursor: pointer;
 }
 
+/* Small link back to Spencer's site */
+#brand {
+  position: fixed; left: 14px; bottom: 12px; padding: 4px 10px; border-radius: 999px;
+  background: rgba(255, 255, 255, 0.8); box-shadow: 0 2px 8px rgba(20, 50, 80, 0.15);
+  font-size: 11px; font-weight: 700; letter-spacing: 0.3px; color: #1d4e7a; text-decoration: none;
+}
+#brand:hover { background: #fff; color: #2a7bd1; }
+
+/* Short screens (landscape phones, small laptop windows): compact controls */
+@media (max-height: 760px) {
+  #nav .zoom input { height: 90px; }
+  #minimap { width: 135px; height: 180px; }
+}
+@media (max-height: 520px) {
+  #nav { gap: 5px; padding: 6px 5px 8px; }
+  #nav .compass { width: 40px; height: 40px; }
+  #nav .zoom input { height: 60px; }
+  #minimap { display: none; }
+  #legend, .help, .views { display: none; }
+}
+
 @media (max-width: 700px) {
-  #panel { width: auto; right: 14px; padding: 10px 12px; }
+  #panel { width: auto; right: 98px; padding: 10px 12px; }
+  #card { top: auto; bottom: 28px; left: 14px; right: 98px; width: auto; }
   #legend, .help { display: none; }
   #minimap { width: 120px; height: 160px; }
 }

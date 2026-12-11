@@ -186,6 +186,9 @@ def main():
     # smooth outline
     m = ndimage.gaussian_filter(m.astype(np.float32), 3) > 0.5
 
+    # The mask grid has one extra row/column; this crop covers exactly the texture extent.
+    m_tex = m[: int(round((y1 - y0) / mres)), : int(round((x1 - x0) / mres))]
+
     def mask_at(x, y):
         cc = (np.asarray(x) - x0) / mres
         rr = (y1 - np.asarray(y)) / mres
@@ -280,7 +283,7 @@ def main():
     img = img * (1 - sa) + stripes[..., :3] * sa
 
     # Alpha = the cropped board (the 3D page ignores it; the minimap uses it).
-    alpha = np.asarray(Image.fromarray((ndimage.binary_dilation(m, iterations=2) * 255).astype(np.uint8))
+    alpha = np.asarray(Image.fromarray((ndimage.binary_dilation(m_tex, iterations=2) * 255).astype(np.uint8))
                        .resize((W, H), Image.BILINEAR))
     rgba = np.dstack([np.clip(img, 0, 255).astype(np.uint8), alpha])
     Image.fromarray(rgba, "RGBA").save(OUT / "surface.png", optimize=True)
@@ -316,7 +319,7 @@ def main():
     tx, ty = tx[ok], ty[ok]
     # Fill pass: any off-trail forest pixel still farther than ~1 x spacing from a tree gets one.
     # Catches gaps left by jitter and slivers between trails, lift lines and the board edge.
-    forest = (np.asarray(Image.fromarray((m * 255).astype(np.uint8)).resize((W, H), Image.NEAREST)) > 0)
+    forest = (np.asarray(Image.fromarray((m_tex * 255).astype(np.uint8)).resize((W, H), Image.NEAREST)) > 0)
     forest &= (clear < 0.15) & (trail_a < 0.05) & (glade_a < 0.5)
     for _ in range(3):
         have = np.zeros((H, W), bool)
