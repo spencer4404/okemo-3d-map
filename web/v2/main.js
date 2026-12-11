@@ -135,6 +135,7 @@ terrainMat.onBeforeCompile = (sh) => {
     floorMap: { value: floorTex }, sdfA: { value: sdfA }, sdfB: { value: sdfB }, sdfC: { value: sdfC },
     sdfSize: { value: new THREE.Vector2(sdfA.image.width, sdfA.image.height) },
     uRange: { value: SDF.range_m }, uStripe: { value: SDF.stripe_width_m },
+    uDiamond: { value: (SDF.diamond_m || [4.2, 3.0])[1] },
     cSnow: { value: new THREE.Color('#fafcff') }, cEdge: { value: new THREE.Color('#e2ebf5') },
     cLift: { value: new THREE.Color('#e8eef0') }, cGreen: { value: new THREE.Color('#2ea043') },
     cBlue: { value: new THREE.Color('#2062d6') }, cBlack: { value: new THREE.Color('#19191c') },
@@ -143,7 +144,7 @@ terrainMat.onBeforeCompile = (sh) => {
   sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
     uniform sampler2D floorMap, sdfA, sdfB, sdfC;
     uniform vec2 sdfSize;
-    uniform float uRange, uStripe;
+    uniform float uRange, uStripe, uDiamond;
     uniform vec3 cSnow, cEdge, cLift, cGreen, cBlue, cBlack, cUnknown;
     // 1 inside (d < hw), 0 outside, anti-aliased over about one screen pixel.
     float cover(float d, float hw) { float aa = max(fwidth(d), 1e-4) * 0.75; return 1.0 - smoothstep(hw - aa, hw + aa, d); }
@@ -155,7 +156,7 @@ terrainMat.onBeforeCompile = (sh) => {
       {
         vec3 sa = (texture2D(sdfA, vMapUv).rgb * 255.0 - 128.0) * (uRange / 127.0); // snow, glade, lift
         vec3 sb = texture2D(sdfB, vMapUv).rgb * (2.0 * uRange);                      // green, blue, black
-        vec2 sc = texture2D(sdfC, vMapUv).rg * (2.0 * uRange);                       // double black, unknown
+        vec3 sc = texture2D(sdfC, vMapUv).rgb * (2.0 * uRange);                      // double black, unknown, diamonds
         vec3 col = texture2D(floorMap, vMapUv).rgb;
         col = mix(col, cLift, 0.9 * cover(sa.z, 0.0));
         col = mix(col, cEdge, cover(sa.x, 2.5));
@@ -167,6 +168,7 @@ terrainMat.onBeforeCompile = (sh) => {
         col = mix(col, cBlue, cover(sb.y, hw));
         col = mix(col, cBlack, cover(sb.z, hw));
         col = mix(col, cBlack, cover(abs(sc.x - 0.8 * uStripe), 0.4 * uStripe));
+        col = mix(col, cBlack, cover(sc.z, uDiamond));                                // expert glades
         diffuseColor.rgb = mix(diffuseColor.rgb, col, near);
       }
     }

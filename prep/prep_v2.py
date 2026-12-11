@@ -47,6 +47,9 @@ OUT = WEB_DATA / "v2"
 TRAIL_WIDTH_M = {"green": 42, "blue": 40, "black": 36, "double_black": 32, "unknown": 36}
 GLADE_WIDTH_M = 30          # gladed runs: snow with sparse trees
 STRIPE_WIDTH_M = 4.5        # the difficulty stripe down the middle
+GLADE_DASH_M = (14.0, 10.0)  # glade dashes: on, off
+DIAMOND_M = (4.2, 3.0)      # expert glades: diamond half-length along the run, half-width across
+DIAMOND_SPACING_M = 13.0
 LIFT_CLEARING_M = 16        # cleared corridor under each lift
 CROP_BUFFER_M = 260         # how much forest to keep around the runs and lifts
 PAD_M = 400                 # extra margin around the runs before cropping
@@ -268,9 +271,16 @@ def main():
         pts = px(t["xy"], SS)
         if len(pts) < 2:
             continue
-        if p.get("gladed"):
+        if p.get("gladed") and d == "double_black":
+            # expert glades: a dotted line of small diamonds
+            for (cxm, cym), (tx_, ty_) in diamond_centres(t["xy"]):
+                a_, b_ = DIAMOND_M
+                corners = [(cxm + tx_ * a_, cym + ty_ * a_), (cxm - ty_ * b_, cym + tx_ * b_),
+                           (cxm - tx_ * a_, cym - ty_ * a_), (cxm + ty_ * b_, cym - tx_ * b_)]
+                sd.polygon(px(corners, SS), fill=col)
+        elif p.get("gladed"):
             # dashed stripe for glades
-            seg_len, gap = 14 / s * SS, 10 / s * SS
+            seg_len, gap = GLADE_DASH_M[0] / s * SS, GLADE_DASH_M[1] / s * SS
             for a, b in dashes(pts, seg_len, gap):
                 sd.line([a, b], fill=col, width=max(1, int(sw)))
         elif d == "double_black":
@@ -410,9 +420,9 @@ def main():
         "texture": {"file": "surface.png", "width": W, "height": H, "m_per_px": s},
         "floor": "floor.png",
         "sdf": {"files": ["sdf_a.png", "sdf_b.png", "sdf_c.png"], "m_per_px": SDF_M_PER_PX,
-                "channels": [["snow", "glade", "lift"], ["green", "blue", "black"], ["double_black", "unknown", None]],
+                "channels": [["snow", "glade", "lift"], ["green", "blue", "black"], ["double_black", "unknown", "glade_diamonds"]],
                 "signed": ["snow", "glade", "lift"], "range_m": SDF_RANGE_M,
-                "stripe_width_m": STRIPE_WIDTH_M},
+                "stripe_width_m": STRIPE_WIDTH_M, "diamond_m": list(DIAMOND_M)},
         "min_h": float(heights[inside > 0].min()), "max_h": float(heights.max()),
         "trees": {"file": "trees.bin", "count": int(len(trees)), "fields": ["x", "z", "scale", "rot", "shade"]},
         "lifts": lifts_out,
@@ -470,6 +480,7 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
     big = lambda: np.full((Hh, Ww), 1e9, np.float32)
     snow, glade, lift = big(), big(), big()
     stripe = {k: big() for k in ("green", "blue", "black", "double_black", "unknown")}
+    diamond = big()  # diamond-shaped distance (metres across) to expert-glade diamonds
     for t in T:
         p = t["p"]
         gl = bool(p.get("gladed"))
@@ -482,10 +493,13 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
         _seg_min(glade if gl else snow, [t["xy"]], x0, y1, s, offset=w / 2)
         d = p.get("difficulty") if p.get("difficulty") in stripe else "unknown"
         if gl:  # dashed stripe: distance to the dashes
-            # Glades always get a single dashed line (the double-black style would outline each
-            # dash and look hollow), drawn black for expert glades too.
-            segs = dashes([tuple(q) for q in t["xy"]], 14.0, 10.0)
-            _seg_min(stripe["black" if d == "double_black" else d], [np.array(sg) for sg in segs], x0, y1, s)
+            # Glades get dashes; expert glades get diamonds (two offset stripes would outline each
+            # dash and look hollow).
+            if d == "double_black":
+                _diamond_min(diamond, t["xy"], x0, y1, s)
+            else:
+                segs = dashes([tuple(q) for q in t["xy"]], *GLADE_DASH_M)
+                _seg_min(stripe[d], [np.array(sg) for sg in segs], x0, y1, s)
         else:
             _seg_min(stripe[d], [t["xy"]], x0, y1, s)
     for l in L:
@@ -494,11 +508,44 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
     R = SDF_RANGE_M
     signed = lambda a: np.clip(np.round(128 + a * (127 / R)), 0, 255).astype(np.uint8)
     unsigned = lambda a: np.clip(np.round(a * (255 / (2 * R))), 0, 255).astype(np.uint8)
-    zero = np.zeros((Hh, Ww), np.uint8)
     for name, chans in (("sdf_a.png", (signed(snow), signed(glade), signed(lift))),
                         ("sdf_b.png", (unsigned(stripe["green"]), unsigned(stripe["blue"]), unsigned(stripe["black"]))),
-                        ("sdf_c.png", (unsigned(stripe["double_black"]), unsigned(stripe["unknown"]), zero))):
+                        ("sdf_c.png", (unsigned(stripe["double_black"]), unsigned(stripe["unknown"]), unsigned(diamond)))):
         Image.fromarray(np.dstack(chans), "RGB").save(OUT / name, optimize=True)
+
+
+def diamond_centres(xy, spacing=DIAMOND_SPACING_M):
+    """(centre, unit tangent) every `spacing` metres along a polyline, starting half a step in."""
+    xy = np.asarray(xy, float)
+    seg = np.hypot(*np.diff(xy, axis=0).T)
+    cum = np.concatenate([[0], np.cumsum(seg)])
+    out = []
+    for d in np.arange(spacing / 2, cum[-1], spacing):
+        i = min(int(np.searchsorted(cum, d, side="right")) - 1, len(seg) - 1)
+        if seg[i] == 0:
+            continue
+        f = (d - cum[i]) / seg[i]
+        c = xy[i] + (xy[i + 1] - xy[i]) * f
+        tng = (xy[i + 1] - xy[i]) / seg[i]
+        out.append((tuple(c), tuple(tng)))
+    return out
+
+
+def _diamond_min(field, xy, x0, y1, s, reach=20.0):
+    """field = min(field, b * (|u|/a + |v|/b)) around each diamond: < b inside the diamond."""
+    a, b = DIAMOND_M
+    Hh, Ww = field.shape
+    for (cxm, cym), (tx, ty) in diamond_centres(xy):
+        c0, c1 = max(int((cxm - reach - x0) / s), 0), min(int((cxm + reach - x0) / s) + 1, Ww)
+        r0, r1 = max(int((y1 - cym - reach) / s), 0), min(int((y1 - cym + reach) / s) + 1, Hh)
+        if c0 >= c1 or r0 >= r1:
+            continue
+        PX, PY = np.meshgrid(x0 + (np.arange(c0, c1) + 0.5) * s, y1 - (np.arange(r0, r1) + 0.5) * s)
+        u = (PX - cxm) * tx + (PY - cym) * ty
+        v = -(PX - cxm) * ty + (PY - cym) * tx
+        d = b * (np.abs(u) / a + np.abs(v) / b)
+        sub = field[r0:r1, c0:c1]
+        np.minimum(sub, d, out=sub)
 
 
 def dashes(pts, on, off):

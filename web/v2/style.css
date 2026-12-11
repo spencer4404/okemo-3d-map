@@ -29,6 +29,9 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
 .ic.dblack { width: 20px; }
 .ic.dblack b { position: absolute; top: 0; width: 11px; height: 11px; background: #19191c; transform: rotate(45deg) scale(0.75); }
 .ic.dblack b:last-child { left: 9px; }
+.ic.glade, .ic.gladex { width: 22px; display: inline-flex; align-items: center; justify-content: space-between; }
+.ic.glade b { width: 5px; height: 3px; background: #19191c; border-radius: 1px; }
+.ic.gladex b { width: 5px; height: 5px; background: #19191c; transform: rotate(45deg); }
 .ic.unknown { background: #888; border-radius: 3px; }
 .ic.lift { background: #c8372d; border-radius: 3px; border: 2px solid #fff; box-shadow: 0 0 0 1px #c8372d; }
 .lbl.lift .ic.lift { box-shadow: none; }
