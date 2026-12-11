@@ -1,22 +1,22 @@
-// Trail names painted on the snow, like street names on a road map.
+// Trail names printed on the snow, like street names on a road map.
 //
 // Zoomed out, trail names float above the mountain as HTML tags (main.js). Zoomed in, each tag
 // slides down onto its trail and becomes a ribbon of text laid along the trail's centreline.
-// While you pan, the ribbon slides along the trail to stay on screen. The ribbon has a snow-
-// coloured backing, so the difficulty stripe down the trail stops under the text instead of
-// striking through it.
+// While you pan, the ribbon slides along the trail to stay on screen. The text sits on the
+// trail's own snow, beside the difficulty stripe (like a street name next to its line), so the
+// stripe never strikes through it.
 import * as THREE from 'three';
 
-const ENTER_DIST = 1500;  // camera-to-target distance (m) below which names go onto the trails
-const EXIT_DIST = 1800;   // ...and above which they lift off again (hysteresis)
+const ENTER_DIST = 1100;  // camera-to-target distance (m) below which names go onto the trails
+const EXIT_DIST = 1350;   // ...and above which they lift off again (hysteresis)
 const TEXT_PX = 22;       // wanted on-screen height of the ribbon text, in CSS pixels
-const MAX_RIBBONS = 18;
+const MAX_RIBBONS = 30;
 const STEP = 2;           // resample spacing of trail paths (m)
 const ROWS = 28, COLS = 5; // ribbon mesh resolution along / across
 const LIFT = 1.6;         // metres above the low-poly facets
 const FADE_S = 0.5;        // seconds for a name to slide onto / off its trail
 const RISE = 20;          // the floating tags hover this high; ribbons drop from here as they appear
-const EDGE_PX = 46;       // keep ribbons this far inside the screen edge
+const EDGE_PX = 30;       // keep ribbons this far inside the screen edge
 
 const DIFF_COLOR = { green: '#2ea043', blue: '#2062d6', black: '#19191c', double_black: '#19191c' };
 
@@ -93,24 +93,19 @@ const BEND_OK = 0.9, BEND_MAX = 1.7;
 
 // --- ribbon texture ----------------------------------------------------------------------
 function makeTexture(name, difficulty) {
-  const H = 64, font = '700 38px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+  const H = 64, font = '700 48px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
   const c = document.createElement('canvas');
   const g = c.getContext('2d');
   g.font = font;
-  const icon = 30, pad = 30, gap = 10;
+  const icon = 30, pad = 12, gap = 10; // letters fill most of the ribbon's height
   const tw = Math.ceil(g.measureText(name).width);
   c.width = pad + icon + gap + tw + pad; c.height = H;
   g.font = font;
-  // Snow-coloured backing: hides the difficulty stripe under the text, with soft ends so the
-  // stripe fades out and back in rather than stopping hard.
-  const grad = g.createLinearGradient(0, 0, c.width, 0);
-  const e = Math.min(0.2, 22 / c.width);
-  grad.addColorStop(0, 'rgba(250,252,255,0)');
-  grad.addColorStop(e, 'rgba(250,252,255,1)');
-  grad.addColorStop(1 - e, 'rgba(250,252,255,1)');
-  grad.addColorStop(1, 'rgba(250,252,255,0)');
-  g.fillStyle = grad;
-  g.fillRect(0, 8, c.width, H - 16);
+  // No backing: the trail's own snow shows through. A thin snow-coloured halo round the letters
+  // keeps them crisp where they come close to a trail edge or the stripe.
+  g.lineJoin = 'round';
+  g.strokeStyle = 'rgba(250,252,255,0.9)';
+  g.lineWidth = 7;
   // Difficulty mark (drawn here, no resort art).
   const ix = pad + icon / 2, iy = H / 2, col = DIFF_COLOR[difficulty] || '#888';
   g.fillStyle = col;
@@ -120,8 +115,9 @@ function makeTexture(name, difficulty) {
     const dia = (x, r) => { g.beginPath(); g.moveTo(x, iy - r); g.lineTo(x + r, iy); g.lineTo(x, iy + r); g.lineTo(x - r, iy); g.closePath(); g.fill(); };
     if (difficulty === 'black') dia(ix, 13); else { dia(ix - 7, 11); dia(ix + 9, 11); }
   } else { g.fillRect(ix - 9, iy - 9, 18, 18); }
-  g.fillStyle = '#22313f';
   g.textBaseline = 'middle';
+  g.strokeText(name, pad + icon + gap, H / 2 + 2);
+  g.fillStyle = '#22313f';
   g.fillText(name, pad + icon + gap, H / 2 + 2);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -145,13 +141,15 @@ function makeMesh(tex) {
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   geo.setIndex(idx);
-  const mat = new THREE.MeshBasicMaterial({
+  // Lit like the ground, so the text looks printed on the snow (and takes tree shadows).
+  const mat = new THREE.MeshLambertMaterial({
     map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: true,
     polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -8,
   });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = 5;
+  mesh.receiveShadow = true;
   mesh.visible = false;
   return mesh;
 }
@@ -181,9 +179,13 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
     const trails = byName.get(l.name) || [];
     const pieces = trails.map((t) => buildPiece(t.path));
     const widths = trails.map((t) => t.width_m || 36);
+    // The text runs alongside the difficulty stripe, never over it. Distance from the centreline
+    // to the stripe's outer edge (main.js draws double blacks as two lines 0.8 stripe widths out).
+    const stripe = (sceneData.sdf && sceneData.sdf.stripe_width_m) || 4.5;
+    const clears = trails.map((t) => (t.difficulty === 'double_black' ? 1.2 * stripe : 0.5 * stripe) + 1.2);
     let pi = 0, best = -1;
     pieces.forEach((pc, i) => { if (pc.len > best) { best = pc.len; pi = i; } });
-    st = { pieces, widths, pi, s: 0, sDisp: 0, flip: false, t: 0, want: false, mesh: null, aspect: 1,
+    st = { pieces, widths, clears, why: '', pi, s: 0, sDisp: 0, flip: false, t: 0, want: false, mesh: null, aspect: 1,
       center: new THREE.Vector3(), rise: 0, screen: [0, 0], hasScreen: false, Lw: 0, h: 0, ok: false };
     if (pieces.length) st.s = st.sDisp = l.at ? nearestS(pieces[pi], l.at[0], l.at[1]) : pieces[pi].len / 2;
     states.set(l, st);
@@ -207,24 +209,34 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
   // Pick the arc-length position for the ribbon centre: stay put while the whole ribbon is on
   // screen, otherwise slide to the nearest spot where it fits (possibly onto another piece of
   // the same trail).
-  function chooseS(st, Lw, W, Hh, blocked) {
+  function chooseS(st, Lw, h, W, Hh, blocked) {
     const runs = [];
     const sc = [0, 0];
-    const inFrame = (x, z) => {
+    const tx = controls.target.x, tz = controls.target.z;
+    const reach = camera.position.distanceTo(controls.target) * 4;
+    // Tests where the middle of the text would be: beside the stripe, on the reading side.
+    const inFrame = (pc, i, pi) => {
+      const n = pc.xs.length, i0 = Math.max(0, i - 2), i1 = Math.min(n - 1, i + 2);
+      let dx = pc.xs[i1] - pc.xs[i0], dz = pc.zs[i1] - pc.zs[i0];
+      const dl = Math.hypot(dx, dz) || 1, dir = st.flip ? -1 : 1;
+      dx *= dir / dl; dz *= dir / dl;
+      const off = -(st.clears[pi] + h / 2);
+      const x = pc.xs[i] + dz * off, z = pc.zs[i] - dx * off;
       if (!toScreen(x, groundY(x, z), z, W, Hh, sc)) return false;
       if (sc[0] < EDGE_PX || sc[0] > W - EDGE_PX || sc[1] < EDGE_PX || sc[1] > Hh - EDGE_PX) return false;
+      st.seen = true; // on screen, even if something else is already there
       for (const b of blocked) if (sc[0] > b[0] && sc[0] < b[2] && sc[1] > b[1] && sc[1] < b[3]) return false;
       return true;
     };
     st.pieces.forEach((pc, pi) => {
       if (pc.len < Lw + 6) return;
-      const camD = Math.hypot(camera.position.x - pc.cx, camera.position.z - pc.cz);
-      if (camD - pc.radius > 12000) return;
+      // Cheap cull: pieces nowhere near the view.
+      if (Math.hypot(tx - pc.cx, tz - pc.cz) - pc.radius > reach) return;
       let start = -1;
       const n = pc.xs.length, stride = 3;
       for (let i = 0; i <= n; i += stride) {
         const ii = Math.min(i, n - 1);
-        const ok = i < n && inFrame(pc.xs[ii], pc.zs[ii]);
+        const ok = i < n && inFrame(pc, ii, pi);
         if (ok && start < 0) start = pc.cum[ii];
         if ((!ok || i + stride > n) && start >= 0) {
           const end = ok ? pc.cum[ii] : pc.cum[Math.max(0, ii - stride)];
@@ -285,7 +297,7 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
       const tl = Math.hypot(tx, tz) || 1;
       const nx = tz / tl, nz = -tx / tl; // left of the reading direction, seen from above = text top
       for (let c = 0; c < COLS; c++) {
-        const off = (0.5 - c / (COLS - 1)) * h;
+        const off = -(st.clears[st.pi] + (c / (COLS - 1)) * h); // column 0 (text top) nearest the stripe
         const x = p[0] + nx * off, z = p[1] + nz * off;
         const k = (r * COLS + c) * 3;
         pos[k] = x; pos[k + 1] = groundY(x, z) + LIFT + rise; pos[k + 2] = z;
@@ -293,21 +305,25 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
     }
     st.mesh.geometry.attributes.position.needsUpdate = true;
     st.mesh.geometry.boundingSphere = null; // recomputed on the next raycast
-    const m = sampleAt(pc, st.sDisp, tmp);
-    st.center.set(m[0], groundY(m[0], m[1]) + LIFT, m[1]);
+    const mid = ((ROWS >> 1) * COLS + (COLS >> 1)) * 3;
+    st.center.set(pos[mid], pos[mid + 1] - st.rise, pos[mid + 2]);
   }
 
-  // Screen box of the current ribbon, for decluttering.
-  function ribbonBox(st, W, Hh) {
+  // Screen boxes along the current ribbon, for decluttering. A chain of small boxes hugs a
+  // diagonal or curved name far better than one big box would.
+  function ribbonBoxes(st, W, Hh) {
     const pos = st.mesh.geometry.attributes.position.array;
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    const sc = [0, 0];
-    for (let r = 0; r <= ROWS; r += 4) for (const c of [0, COLS - 1]) {
-      const k = (r * COLS + c) * 3;
-      toScreen(pos[k], pos[k + 1] - st.rise, pos[k + 2], W, Hh, sc); // where it lands, not where it is
-      x0 = Math.min(x0, sc[0]); y0 = Math.min(y0, sc[1]); x1 = Math.max(x1, sc[0]); y1 = Math.max(y1, sc[1]);
+    const sc = [0, 0], boxes = [];
+    for (let r0 = 0; r0 < ROWS; r0 += 4) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let r = r0; r <= Math.min(ROWS, r0 + 4); r++) for (const c of [0, COLS - 1]) {
+        const k = (r * COLS + c) * 3;
+        toScreen(pos[k], pos[k + 1] - st.rise, pos[k + 2], W, Hh, sc); // where it lands, not where it is
+        x0 = Math.min(x0, sc[0]); y0 = Math.min(y0, sc[1]); x1 = Math.max(x1, sc[0]); y1 = Math.max(y1, sc[1]);
+      }
+      boxes.push([x0, y0, x1, y1]);
     }
-    return [x0, y0, x1, y1];
+    return boxes;
   }
 
   return {
@@ -320,6 +336,7 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
       const camDist = camera.position.distanceTo(controls.target);
       groundMode = groundMode ? camDist < EXIT_DIST : camDist < ENTER_DIST;
       this.count = 0;
+      this.boxes = [];
     },
     // Place the ribbon for one trail label. `placed` holds screen boxes already taken (UI panels
     // and higher-priority names); `ui` holds just the UI panels. Returns
@@ -328,7 +345,9 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
     place(l, placed, ui, labelsOn, W, Hh) {
       const st = stateFor(l);
       let want = false;
-      if (labelsOn && groundMode && st.pieces.length && this.count < MAX_RIBBONS) {
+      st.why = !labelsOn ? 'names off' : !groundMode ? 'zoomed out' : !st.pieces.length ? 'no trail path'
+        : this.count >= MAX_RIBBONS ? 'too many names' : '';
+      if (!st.why) {
         ensureMesh(l, st);
         // World size for TEXT_PX-tall text at this distance, capped to fit inside the trail.
         const focal = Hh / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
@@ -338,17 +357,33 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
         const d = Math.max(50, camera.position.distanceTo(ref));
         // Text lying on the slope is foreshortened when seen at a low angle, so make it a bit bigger.
         const sinE = Math.max(0.3, (camera.position.y - ref.y) / d);
-        st.h = THREE.MathUtils.clamp(TEXT_PX * d / focal / Math.sqrt(sinE), 5, st.widths[st.pi] * 0.72);
-        st.Lw = st.h * st.aspect;
-        if (chooseS(st, st.Lw, W, Hh, ui)) {
+        // Fits between the stripe and the trail edge.
+        // Fits between the stripe and the trail edge, clear of the trees.
+        const roomFor = (pi) => Math.max(2.5, st.widths[pi] / 2 - st.clears[pi] - 1);
+        const wanted = TEXT_PX * d / focal / Math.sqrt(sinE);
+        // Only other on-trail names and the UI panels block a name; floating lift tags may overlap it.
+        const blocked = ui.concat(this.boxes);
+        const m = st.want ? 3 : 0; // a little slack once shown, so names don't flicker on and off
+        const hits = (boxes) => boxes.some((box) => blocked.some((b) => box[0] + m < b[2] && box[2] - m > b[0] && box[1] + m < b[3] && box[3] - m > b[1]));
+        // If the full size has nowhere to go (short trail, tight bends, crowding), try smaller text.
+        st.seen = false;
+        let boxes = null;
+        for (const k of [1, 0.75, 0.55]) {
+          const pi0 = st.pi;
+          st.h = Math.max(2.5, Math.min(wanted, roomFor(st.pi)) * k);
+          st.Lw = st.h * st.aspect;
+          // Parts of the trail already under another name don't count as free.
+          if (!chooseS(st, st.Lw, st.h, W, Hh, blocked)) { if (!st.seen) break; continue; }
+          if (st.pi !== pi0) { st.h = Math.min(st.h, roomFor(st.pi)); st.Lw = st.h * st.aspect; }
           if (Math.abs(st.s - st.sDisp) > st.Lw * 3) st.sDisp = st.s;
           st.sDisp += (st.s - st.sDisp) * Math.min(1, (this.dt || 0.016) * 8);
           buildRibbon(st, W, Hh);
-          const box = ribbonBox(st, W, Hh);
-          const m = st.want ? 4 : 0; // a little slack once shown, so names don't flicker on and off
-          const hit = placed.some((b) => box[0] + m < b[2] && box[2] - m > b[0] && box[1] + m < b[3] && box[3] - m > b[1]);
-          if (!hit) { want = true; placed.push(box); this.count++; }
+          const b = ribbonBoxes(st, W, Hh);
+          // Mid-slide the drawn spot isn't the approved one yet, so don't judge overlap until it lands.
+          if (Math.abs(st.s - st.sDisp) > 1 || !hits(b)) { boxes = b; break; }
         }
+        if (boxes) { want = true; placed.push(...boxes); this.boxes.push(...boxes); this.count++; }
+        else st.why = st.seen ? 'no free on-screen stretch' : 'trail off screen';
       }
       st.want = want;
       const step = (this.dt || 0.016) / FADE_S;
@@ -360,7 +395,10 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
       }
       st.hasScreen = st.t > 0 || want;
       if (st.hasScreen) toScreen(st.center.x, st.center.y, st.center.z, W, Hh, st.screen);
-      return { t: st.t, screen: st.hasScreen ? st.screen : null };
+      // Zoomed in, every name lives on its trail: one that can't fit right now is hidden rather
+      // than left floating, and appears as soon as you pan or zoom to where it fits.
+      const hide = st.why !== '' && st.why !== 'zoomed out' && st.why !== 'names off';
+      return { t: st.t, screen: st.hasScreen ? st.screen : null, hide };
     },
     groundMode: () => groundMode,
     pick(clientX, clientY) {
@@ -392,6 +430,7 @@ export function createTrailLabels({ scene, camera, controls, canvas, sceneData, 
         if (hit && onPick) onPick(hit.label, hit.point);
       });
       canvas.addEventListener('pointercancel', lift);
+      canvas.addEventListener('lostpointercapture', lift);
       canvas.addEventListener('pointermove', (e) => {
         const d = downs.get(e.pointerId);
         if (d) { if (Math.hypot(e.clientX - d[0], e.clientY - d[1]) > 5) isClick = false; return; }

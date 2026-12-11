@@ -473,7 +473,7 @@ function updateLabels() {
     // Zoomed in, trail names slide down onto their trail (t: 0 floating .. 1 on the trail).
     const above = camera.position.y > controls.target.y;
     const rb = l.kind === 'trail' ? trailLabels.place(l, placed, ui, labelsOn && above, W, Hh) : { t: 0, screen: null };
-    if (rb.t >= 1) { if (l.el.style.display !== 'none') l.el.style.display = 'none'; continue; }
+    if (rb.t >= 1 || (rb.hide && !rb.t)) { if (l.el.style.display !== 'none') l.el.style.display = 'none'; continue; }
     let show = labelsOn && above && (shown < maxShown || rb.t > 0);
     let sx = 0, sy = 0, sc = 1;
     if (show) {
