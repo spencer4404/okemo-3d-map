@@ -52,6 +52,8 @@ CROP_BUFFER_M = 260         # how much forest to keep around the runs and lifts
 PAD_M = 400                 # extra margin around the runs before cropping
 TREE_SPACING_M = 13.0       # jittered grid spacing for pines
 GLADE_TREE_KEEP = 0.22      # share of trees kept inside glades
+SDF_M_PER_PX = 2.0          # distance-field resolution (edges stay sharp well below this)
+SDF_RANGE_M = 16.0          # distances are stored in +-16 m (signed) or 0-32 m (unsigned)
 
 COLORS = {
     "floor": (196, 211, 208),        # snowy forest floor between the pines
@@ -284,6 +286,15 @@ def main():
     Image.fromarray(rgba, "RGBA").save(OUT / "surface.png", optimize=True)
     log(f"surface.png {W} x {H} px")
 
+    # Floor-only texture for the 3D page (snow and stripes are drawn sharp by the shader).
+    floor = base * (1 - tmix) + dark * tmix
+    Image.fromarray(np.clip(floor, 0, 255).astype(np.uint8)).resize((W // 2, H // 2), Image.BILINEAR) \
+        .save(OUT / "floor.png", optimize=True)
+
+    # --- distance fields: crisp trail edges and stripes at any zoom --------------------
+    write_distance_fields(T, L, x0, y1, W * s, H * s, SDF_M_PER_PX)
+    log(f"distance fields at {SDF_M_PER_PX} m/px")
+
     # --- pine trees -----------------------------------------------------------------
     sp = TREE_SPACING_M
     tx, ty = np.meshgrid(np.arange(x0, x1, sp), np.arange(y0, y1, sp))
@@ -394,6 +405,11 @@ def main():
         "center_utm": [round(cx, 2), round(cy, 2)],
         "grid": {"nx": nx, "ny": ny, "cell": c, "x0": round(x0 - cx, 2), "z0": round(cy - y1, 2)},
         "texture": {"file": "surface.png", "width": W, "height": H, "m_per_px": s},
+        "floor": "floor.png",
+        "sdf": {"files": ["sdf_a.png", "sdf_b.png", "sdf_c.png"], "m_per_px": SDF_M_PER_PX,
+                "channels": [["snow", "glade", "lift"], ["green", "blue", "black"], ["double_black", "unknown", None]],
+                "signed": ["snow", "glade", "lift"], "range_m": SDF_RANGE_M,
+                "stripe_width_m": STRIPE_WIDTH_M},
         "min_h": float(heights[inside > 0].min()), "max_h": float(heights.max()),
         "trees": {"file": "trees.bin", "count": int(len(trees)), "fields": ["x", "z", "scale", "rot", "shade"]},
         "lifts": lifts_out,
@@ -406,6 +422,78 @@ def main():
     }
     (OUT / "scene.json").write_text(json.dumps(scene, separators=(",", ":")))
     log("wrote", OUT.relative_to(ROOT))
+
+
+def _seg_min(field, lines, x0, y1, s, offset=0.0, reach=34.0):
+    """field = min(field, distance to the polylines - offset), in metres. Exact, per pixel centre."""
+    Hh, Ww = field.shape
+    for xy in lines:
+        xy = np.asarray(xy, float)
+        for (ax, ay), (bx, by) in zip(xy[:-1], xy[1:]):
+            c0 = max(int((min(ax, bx) - reach - x0) / s), 0)
+            c1 = min(int((max(ax, bx) + reach - x0) / s) + 1, Ww)
+            r0 = max(int((y1 - max(ay, by) - reach) / s), 0)
+            r1 = min(int((y1 - min(ay, by) + reach) / s) + 1, Hh)
+            if c0 >= c1 or r0 >= r1:
+                continue
+            px_ = x0 + (np.arange(c0, c1) + 0.5) * s
+            py_ = y1 - (np.arange(r0, r1) + 0.5) * s
+            PX, PY = np.meshgrid(px_, py_)
+            dx, dy = bx - ax, by - ay
+            L2 = dx * dx + dy * dy
+            t = np.clip(((PX - ax) * dx + (PY - ay) * dy) / L2, 0, 1) if L2 > 0 else 0.0
+            d = np.hypot(PX - (ax + t * dx), PY - (ay + t * dy)) - offset
+            sub = field[r0:r1, c0:c1]
+            np.minimum(sub, d, out=sub)
+
+
+def _poly_signed(field, rings, x0, y1, s):
+    """field = min(field, signed distance to polygons), negative inside."""
+    if not rings:
+        return
+    Hh, Ww = field.shape
+    dist = np.full_like(field, 1e9)
+    _seg_min(dist, [np.vstack([r, r[:1]]) for r in rings], x0, y1, s)
+    img = Image.new("L", (Ww, Hh), 0)
+    dr = ImageDraw.Draw(img)
+    for r in rings:
+        dr.polygon([((x - x0) / s - 0.5, (y1 - y) / s - 0.5) for x, y in r], fill=255)
+    inside = np.asarray(img) > 0
+    np.minimum(field, np.where(inside, -dist, dist), out=field)
+
+
+def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
+    Ww, Hh = int(round(width_m / s)), int(round(height_m / s))
+    big = lambda: np.full((Hh, Ww), 1e9, np.float32)
+    snow, glade, lift = big(), big(), big()
+    stripe = {k: big() for k in ("green", "blue", "black", "double_black", "unknown")}
+    for t in T:
+        p = t["p"]
+        gl = bool(p.get("gladed"))
+        if t["poly"]:
+            _poly_signed(glade if gl else snow, [t["xy"]], x0, y1, s)
+            continue
+        if len(t["xy"]) < 2:
+            continue
+        w = GLADE_WIDTH_M if gl else TRAIL_WIDTH_M.get(p.get("difficulty"), 36)
+        _seg_min(glade if gl else snow, [t["xy"]], x0, y1, s, offset=w / 2)
+        d = p.get("difficulty") if p.get("difficulty") in stripe else "unknown"
+        if gl:  # dashed stripe: distance to the dashes
+            segs = dashes([tuple(q) for q in t["xy"]], 14.0, 10.0)
+            _seg_min(stripe[d], [np.array(sg) for sg in segs], x0, y1, s)
+        else:
+            _seg_min(stripe[d], [t["xy"]], x0, y1, s)
+    for l in L:
+        _seg_min(lift, [l["xy"]], x0, y1, s, offset=LIFT_CLEARING_M / 2)
+
+    R = SDF_RANGE_M
+    signed = lambda a: np.clip(np.round(128 + a * (127 / R)), 0, 255).astype(np.uint8)
+    unsigned = lambda a: np.clip(np.round(a * (255 / (2 * R))), 0, 255).astype(np.uint8)
+    zero = np.zeros((Hh, Ww), np.uint8)
+    for name, chans in (("sdf_a.png", (signed(snow), signed(glade), signed(lift))),
+                        ("sdf_b.png", (unsigned(stripe["green"]), unsigned(stripe["blue"]), unsigned(stripe["black"]))),
+                        ("sdf_c.png", (unsigned(stripe["double_black"]), unsigned(stripe["unknown"]), zero))):
+        Image.fromarray(np.dstack(chans), "RGB").save(OUT / name, optimize=True)
 
 
 def dashes(pts, on, off):

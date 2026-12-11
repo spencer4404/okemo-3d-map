@@ -12,12 +12,17 @@ const DATA = 'data/v2/';
 // ---------------------------------------------------------------------------------------
 // Load data
 // ---------------------------------------------------------------------------------------
-const [sceneData, heightsBuf, insideBuf, treesBuf, surfaceTex] = await Promise.all([
+const texLoader = new THREE.TextureLoader();
+const [sceneData, heightsBuf, insideBuf, treesBuf, surfaceTex, floorTex, sdfA, sdfB, sdfC] = await Promise.all([
   fetch(DATA + 'scene.json').then((r) => r.json()),
   fetch(DATA + 'heights.bin').then((r) => r.arrayBuffer()),
   fetch(DATA + 'inside.bin').then((r) => r.arrayBuffer()),
   fetch(DATA + 'trees.bin').then((r) => r.arrayBuffer()),
-  new THREE.TextureLoader().loadAsync(DATA + 'surface.png'),
+  texLoader.loadAsync(DATA + 'surface.png'),
+  texLoader.loadAsync(DATA + 'floor.png'),
+  texLoader.loadAsync(DATA + 'sdf_a.png'),
+  texLoader.loadAsync(DATA + 'sdf_b.png'),
+  texLoader.loadAsync(DATA + 'sdf_c.png'),
 ]).catch((err) => {
   status('Could not load data/v2. Run prep/prep_v2.py first, and serve the web folder with a local server.');
   throw err;
@@ -85,8 +90,15 @@ scene.add(sun, sun.target);
 // ---------------------------------------------------------------------------------------
 // Terrain board: flat-shaded low-poly surface + earthy sides + a snowy "table"
 // ---------------------------------------------------------------------------------------
-surfaceTex.colorSpace = THREE.SRGBColorSpace;
-surfaceTex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+const maxAniso = renderer.capabilities.getMaxAnisotropy();
+for (const t of [surfaceTex, floorTex]) { t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = maxAniso; }
+// Distance fields are data, not colours: no colour conversion, no mipmaps (only used up close).
+for (const t of [sdfA, sdfB, sdfC]) {
+  t.colorSpace = THREE.NoColorSpace;
+  t.generateMipmaps = false;
+  t.minFilter = THREE.LinearFilter;
+  t.magFilter = THREE.LinearFilter;
+}
 
 const nV = G.nx * G.ny;
 const terrainGeo = new THREE.BufferGeometry();
@@ -112,7 +124,54 @@ for (let j = 0; j < G.ny - 1; j++) {
 terrainGeo.setAttribute('position', new THREE.BufferAttribute(tPos, 3));
 terrainGeo.setAttribute('uv', new THREE.BufferAttribute(tUv, 2));
 terrainGeo.setIndex(tris);
-const terrain = new THREE.Mesh(terrainGeo, new THREE.MeshLambertMaterial({ map: surfaceTex, flatShading: true }));
+// Ground material. From afar it shows the painted surface.png (mipmapped, so no shimmer).
+// Up close, where one screen pixel is smaller than a texel, the shader redraws snow, edges,
+// stripes and lift clearings from distance fields, so they stay razor sharp at any zoom.
+const SDF = sceneData.sdf;
+const terrainMat = new THREE.MeshLambertMaterial({ map: surfaceTex, flatShading: true });
+terrainMat.onBeforeCompile = (sh) => {
+  Object.assign(sh.uniforms, {
+    floorMap: { value: floorTex }, sdfA: { value: sdfA }, sdfB: { value: sdfB }, sdfC: { value: sdfC },
+    sdfSize: { value: new THREE.Vector2(sdfA.image.width, sdfA.image.height) },
+    uRange: { value: SDF.range_m }, uStripe: { value: SDF.stripe_width_m },
+    cSnow: { value: new THREE.Color('#fafcff') }, cEdge: { value: new THREE.Color('#e2ebf5') },
+    cLift: { value: new THREE.Color('#e8eef0') }, cGreen: { value: new THREE.Color('#2ea043') },
+    cBlue: { value: new THREE.Color('#2062d6') }, cBlack: { value: new THREE.Color('#19191c') },
+    cUnknown: { value: new THREE.Color('#828282') },
+  });
+  sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
+    uniform sampler2D floorMap, sdfA, sdfB, sdfC;
+    uniform vec2 sdfSize;
+    uniform float uRange, uStripe;
+    uniform vec3 cSnow, cEdge, cLift, cGreen, cBlue, cBlack, cUnknown;
+    // 1 inside (d < hw), 0 outside, anti-aliased over about one screen pixel.
+    float cover(float d, float hw) { float aa = max(fwidth(d), 1e-4) * 0.75; return 1.0 - smoothstep(hw - aa, hw + aa, d); }
+  `).replace('#include <map_fragment>', `#include <map_fragment>
+    {
+      vec2 tex = vMapUv * sdfSize;
+      float tpp = max(length(dFdx(tex)), length(dFdy(tex)));   // distance-field texels per pixel
+      float near = 1.0 - smoothstep(0.7, 1.4, tpp);
+      if (near > 0.0) {
+        vec3 sa = (texture2D(sdfA, vMapUv).rgb * 255.0 - 128.0) * (uRange / 127.0); // snow, glade, lift
+        vec3 sb = texture2D(sdfB, vMapUv).rgb * (2.0 * uRange);                      // green, blue, black
+        vec2 sc = texture2D(sdfC, vMapUv).rg * (2.0 * uRange);                       // double black, unknown
+        vec3 col = texture2D(floorMap, vMapUv).rgb;
+        col = mix(col, cLift, 0.9 * cover(sa.z, 0.0));
+        col = mix(col, cEdge, cover(sa.x, 2.5));
+        col = mix(col, cSnow, 0.85 * cover(sa.y, 0.0));
+        col = mix(col, cSnow, cover(sa.x, 0.0));
+        float hw = 0.5 * uStripe;
+        col = mix(col, cUnknown, cover(sc.y, hw));
+        col = mix(col, cGreen, cover(sb.x, hw));
+        col = mix(col, cBlue, cover(sb.y, hw));
+        col = mix(col, cBlack, cover(sb.z, hw));
+        col = mix(col, cBlack, cover(abs(sc.x - 0.8 * uStripe), 0.4 * uStripe));
+        diffuseColor.rgb = mix(diffuseColor.rgb, col, near);
+      }
+    }
+  `);
+};
+const terrain = new THREE.Mesh(terrainGeo, terrainMat);
 terrain.receiveShadow = true;
 scene.add(terrain);
 
@@ -135,6 +194,62 @@ const walls = new THREE.Mesh(wallGeo, new THREE.MeshLambertMaterial({ vertexColo
 walls.castShadow = true;
 scene.add(walls);
 
+// Underside: a copy of the surface hung SKIRT metres lower, so the board is a solid slab.
+// It carries a debossed siannantuono.com mark (Spencer's branding), read from below.
+const underGeo = new THREE.BufferGeometry();
+const uPos = new Float32Array(nV * 3);
+const uUv = new Float32Array(nV * 2);
+{
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const k of tris) {
+    minX = Math.min(minX, tPos[k * 3]); maxX = Math.max(maxX, tPos[k * 3]);
+    minZ = Math.min(minZ, tPos[k * 3 + 2]); maxZ = Math.max(maxZ, tPos[k * 3 + 2]);
+  }
+  for (let k = 0; k < nV; k++) {
+    uPos[k * 3] = tPos[k * 3]; uPos[k * 3 + 2] = tPos[k * 3 + 2];
+    uUv[k * 2] = (tPos[k * 3] - minX) / (maxX - minX);
+    uUv[k * 2 + 1] = (tPos[k * 3 + 2] - minZ) / (maxZ - minZ); // seen from below, so mirrored
+  }
+}
+const underIdx = [];
+for (let t = 0; t < tris.length; t += 3) underIdx.push(tris[t], tris[t + 2], tris[t + 1]); // flipped to face down
+underGeo.setAttribute('position', new THREE.BufferAttribute(uPos, 3));
+underGeo.setAttribute('uv', new THREE.BufferAttribute(uUv, 2));
+underGeo.setIndex(underIdx);
+
+function watermarkTextures() {
+  // Text along the board's long (north-south) axis, as a colour map plus a bump map for the deboss.
+  const cw = 1024, ch = 1400;
+  const make = (draw) => { const c = document.createElement('canvas'); c.width = cw; c.height = ch; draw(c.getContext('2d')); return c; };
+  const text = (g, fill, blur) => {
+    g.save();
+    g.translate(cw * 0.36, ch / 2); g.rotate(Math.PI / 2); // on the wide part of the board
+    g.font = '700 120px "Trebuchet MS", "Segoe UI", system-ui, sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.filter = blur ? `blur(${blur}px)` : 'none';
+    g.fillStyle = fill; g.fillText('siannantuono.com', 0, 0);
+    g.restore();
+  };
+  const colorCanvas = make((g) => {
+    g.fillStyle = '#5a4230'; g.fillRect(0, 0, cw, ch);
+    text(g, '#3f2e21', 0);
+  });
+  const bumpCanvas = make((g) => {
+    g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
+    text(g, '#000', 3);
+  });
+  const map = new THREE.CanvasTexture(colorCanvas); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = maxAniso;
+  const bump = new THREE.CanvasTexture(bumpCanvas); bump.anisotropy = maxAniso;
+  return { map, bump };
+}
+const wm = watermarkTextures();
+const under = new THREE.Mesh(underGeo, new THREE.MeshLambertMaterial({ map: wm.map, bumpMap: wm.bump, bumpScale: 6, flatShading: true }));
+scene.add(under);
+// Soft light from below so the underside and the deboss are readable.
+const fill = new THREE.DirectionalLight('#fff1dd', 1.1);
+fill.position.set(1500, -3000, 2000);
+scene.add(fill);
+
 const C_LIP = new THREE.Color('#eef3f5'), C_TOP = new THREE.Color('#9a7754'), C_BOT = new THREE.Color('#5a4230');
 function layoutTerrain() {
   for (let k = 0; k < nV; k++) tPos[k * 3 + 1] = (H[k] - MIN_H) * exag;
@@ -154,6 +269,10 @@ function layoutTerrain() {
     put(px, py - 4, pz, C_TOP); put(px, py - d, pz, C_BOT); put(qx, qy - 4, qz, C_TOP);
     put(qx, qy - 4, qz, C_TOP); put(px, py - d, pz, C_BOT); put(qx, qy - d, qz, C_BOT);
   }
+  for (let k = 0; k < nV; k++) uPos[k * 3 + 1] = tPos[k * 3 + 1] - d;
+  underGeo.attributes.position.needsUpdate = true;
+  underGeo.computeVertexNormals();
+  underGeo.computeBoundingSphere();
   wallGeo.attributes.position.needsUpdate = true;
   wallGeo.attributes.color.needsUpdate = true;
   wallGeo.computeVertexNormals();
@@ -347,7 +466,7 @@ function updateLabels() {
   const maxShown = camDist < 700 ? 8 : camDist < 1600 ? 14 : camDist < 3500 ? 22 : 30;
   let shown = 0;
   for (const l of labels) {
-    let show = labelsOn && shown < maxShown;
+    let show = labelsOn && shown < maxShown && camera.position.y > controls.target.y;
     let sx = 0, sy = 0, sc = 1;
     if (show) {
       v.copy(l.pos).project(camera);
@@ -406,13 +525,20 @@ controls.maxDistance = 11000;
 controls.maxPolarAngle = THREE.MathUtils.degToRad(80);
 controls.zoomToCursor = true;
 
+// "Underside" mode lets the camera go below the board to see its base.
+let underMode = false;
+const NORMAL_POLAR = THREE.MathUtils.degToRad(80);
+function setUnder(on) {
+  underMode = on;
+  controls.maxPolarAngle = on ? THREE.MathUtils.degToRad(178) : NORMAL_POLAR;
+}
 const half = { x: ((G.nx - 1) * G.cell) / 2, z: ((G.ny - 1) * G.cell) / 2 };
 // Keep the focus point on the board and resting on the ground, so the camera glides
 // up and down the mountain as you pan.
 controls.addEventListener('change', () => {
   const t = controls.target;
   const cx = THREE.MathUtils.clamp(t.x, -half.x, half.x), cz = THREE.MathUtils.clamp(t.z, -half.z, half.z);
-  const dy = groundY(cx, cz) - t.y;
+  const dy = underMode ? 0 : groundY(cx, cz) - t.y;
   const dx = cx - t.x, dz = cz - t.z;
   if (Math.abs(dy) > 0.01 || dx || dz) {
     const step = new THREE.Vector3(dx, dy * 0.25, dz);
@@ -439,10 +565,11 @@ const VIEWS = [
   { name: 'Main base', at: liftBottom(/sunburst|black ridge|sachem/i), dist: 1500, az: 120, el: 28 },
   { name: 'Jackson Gore', at: liftBottom(/quantum|coleman/i), dist: 1600, az: 80, el: 28 },
   { name: 'Solitude', at: liftBottom(/solitude/i), dist: 1500, az: 150, el: 28 },
+  { name: 'Underside', at: { x: 0, z: 0 }, dist: 6500, az: 90, el: -50, under: true },
 ].filter((vw) => vw.at);
 
 function viewPose(vw) {
-  const target = new THREE.Vector3(vw.at.x, groundY(vw.at.x, vw.at.z), vw.at.z);
+  const target = new THREE.Vector3(vw.at.x, vw.under ? -SKIRT * Math.sqrt(exag) : groundY(vw.at.x, vw.at.z), vw.at.z);
   const az = THREE.MathUtils.degToRad(vw.az), el = THREE.MathUtils.degToRad(vw.el);
   // az measured clockwise from north; camera sits on that side looking back at the target
   const off = new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)).multiplyScalar(vw.dist);
@@ -458,7 +585,7 @@ function flyTo(target, dist, pos) {
 for (const vw of VIEWS) {
   const b = document.createElement('button');
   b.textContent = vw.name;
-  b.onclick = () => { const p = viewPose(vw); flyTo(p.target, vw.dist, p.pos); };
+  b.onclick = () => { setUnder(!!vw.under); const p = viewPose(vw); flyTo(p.target, vw.dist, p.pos); };
   $('views').appendChild(b);
 }
 function stepAnim(now) {
@@ -486,7 +613,7 @@ function stepKeys(dt) {
   if (keys.has('d') || keys.has('arrowright')) mv.add(right);
   if (keys.has('a') || keys.has('arrowleft')) mv.sub(right);
   if (mv.lengthSq()) { mv.setLength(speed); controls.target.add(mv); camera.position.add(mv); }
-  const turn = (keys.has('e') ? 1 : 0) - (keys.has('q') ? 1 : 0);
+  const turn = (keys.has('q') ? 1 : 0) - (keys.has('e') ? 1 : 0);
   if (turn) {
     const off = camera.position.clone().sub(controls.target).applyAxisAngle(new THREE.Vector3(0, 1, 0), turn * dt * 0.9);
     camera.position.copy(controls.target).add(off);
@@ -518,10 +645,12 @@ function panBy(forward, right) { // metres on the ground, camera-relative
 }
 const heading = () => { const f = controls.target.clone().sub(camera.position); return Math.atan2(f.x, -f.z); };
 
-// Press and hold a button to keep moving; a quick tap gives a small step.
+// Press and hold a button to keep moving. Speed eases in and out so nothing jumps.
 const held = new Set();
+const navSpeed = {};
+const navDown = {};
 const NAV = {
-  rotL: (dt) => orbitBy(-0.9 * dt), rotR: (dt) => orbitBy(0.9 * dt),
+  rotL: (dt) => orbitBy(0.9 * dt), rotR: (dt) => orbitBy(-0.9 * dt),
   tiltUp: (dt) => tiltBy(-0.7 * dt), tiltDown: (dt) => tiltBy(0.7 * dt),
   zoomIn: (dt) => setDistance(camera.position.distanceTo(controls.target) * Math.exp(-1.6 * dt)),
   zoomOut: (dt) => setDistance(camera.position.distanceTo(controls.target) * Math.exp(1.6 * dt)),
@@ -538,29 +667,46 @@ for (const b of document.querySelectorAll('#nav [data-act]')) {
     anim = null;
     b.setPointerCapture(e.pointerId);
     held.add(act); b.classList.add('held');
-    NAV[act](0.12);
+    navDown[act] = performance.now();
   });
   for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(ev, stop);
 }
-function stepNav(dt) { for (const act of held) NAV[act](dt); }
+function stepNav(dt, now) {
+  for (const act of Object.keys(NAV)) {
+    // A quick tap still moves a little: treat it as held for at least 0.25 s.
+    const want = held.has(act) || now - (navDown[act] || -1e9) < 250 ? 1 : 0;
+    const v0 = navSpeed[act] || 0;
+    const v1 = v0 + (want - v0) * Math.min(1, dt * 7);
+    navSpeed[act] = v1 < 0.002 ? 0 : v1;
+    if (navSpeed[act]) NAV[act](dt * navSpeed[act]);
+  }
+  if (zoomGoal != null) {
+    const d = camera.position.distanceTo(controls.target);
+    const k = Math.min(1, dt * 8);
+    const nd = Math.exp(Math.log(d) + (Math.log(zoomGoal) - Math.log(d)) * k);
+    setDistance(nd);
+    if (Math.abs(Math.log(nd / zoomGoal)) < 0.002) zoomGoal = null;
+  }
+}
 
 $('compass').addEventListener('click', () => {
   const off = camOffset().applyAxisAngle(UP, heading()); // turn so we look north
   flyTo(controls.target.clone(), 0, controls.target.clone().add(off));
 });
-$('home').addEventListener('click', () => { const p = viewPose(VIEWS[0]); flyTo(p.target, VIEWS[0].dist, p.pos); });
+$('home').addEventListener('click', () => { setUnder(false); const p = viewPose(VIEWS[0]); flyTo(p.target, VIEWS[0].dist, p.pos); });
 
 // Zoom slider: log scale, right/up = closer.
 const zoomEl = $('zoom');
 const zMin = Math.log(controls.minDistance), zMax = Math.log(controls.maxDistance);
 const distToSlider = (d) => Math.round((1 - (Math.log(d) - zMin) / (zMax - zMin)) * 1000);
 let zoomDragging = false;
+let zoomGoal = null; // the slider glides the camera to its distance instead of snapping
 zoomEl.addEventListener('pointerdown', () => { zoomDragging = true; anim = null; });
 addEventListener('pointerup', () => { zoomDragging = false; });
-zoomEl.addEventListener('input', () => setDistance(Math.exp(zMax - (Number(zoomEl.value) / 1000) * (zMax - zMin))));
+zoomEl.addEventListener('input', () => { zoomGoal = Math.exp(zMax - (Number(zoomEl.value) / 1000) * (zMax - zMin)); });
 function syncNav() {
   $('compass').querySelector('.needle').style.transform = `rotate(${(-heading() * 180 / Math.PI).toFixed(1)}deg)`;
-  if (!zoomDragging) zoomEl.value = distToSlider(camera.position.distanceTo(controls.target));
+  if (!zoomDragging && zoomGoal == null) zoomEl.value = distToSlider(camera.position.distanceTo(controls.target));
 }
 
 // Trackpad gestures: two-finger scroll moves, pinch zooms, Shift + scroll turns and tilts.
@@ -652,6 +798,7 @@ $('trees').addEventListener('change', (e) => { trees.visible = e.target.checked;
 $('labelsOn').addEventListener('change', (e) => { labelsOn = e.target.checked; });
 
 addEventListener('resize', () => {
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // e.g. moved to another monitor
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
@@ -677,7 +824,7 @@ renderer.setAnimationLoop((now) => {
   last = now;
   stepAnim(now);
   stepKeys(dt);
-  stepNav(dt);
+  stepNav(dt, now);
   controls.update();
   renderer.render(scene, camera);
   updateLabels();

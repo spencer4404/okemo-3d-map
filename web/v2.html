@@ -49,17 +49,17 @@
   <nav id="nav" aria-label="Camera controls">
     <button id="compass" class="compass" title="Face north"><span class="needle"><i></i></span><b>N</b></button>
     <div class="pair">
-      <button data-act="rotL" title="Turn left">⟲</button>
-      <button data-act="rotR" title="Turn right">⟳</button>
+      <button data-act="rotL" title="Turn left" class="flipx"><svg viewBox="0 0 16 16"><path d="M12.5 9.5A5 5 0 1 1 10 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8.6 1.2 12.6 4 8.4 6z"/></svg></button>
+      <button data-act="rotR" title="Turn right"><svg viewBox="0 0 16 16"><path d="M12.5 9.5A5 5 0 1 1 10 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8.6 1.2 12.6 4 8.4 6z"/></svg></button>
     </div>
-    <div class="pair tilt">
-      <button data-act="tiltUp" title="Tilt up (look down)">⌃</button>
-      <button data-act="tiltDown" title="Tilt down (look across)">⌄</button>
+    <div class="pair">
+      <button data-act="tiltUp" title="Tilt up (look down on the mountain)"><svg viewBox="0 0 12 12"><path d="M2 8 6 4l4 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <button data-act="tiltDown" title="Tilt down (look across)" class="r180"><svg viewBox="0 0 12 12"><path d="M2 8 6 4l4 4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
     </div>
     <div class="pad">
-      <span></span><button data-act="panF" title="Move forward">▲</button><span></span>
-      <button data-act="panL" title="Move left">◀</button><button id="home" title="Whole mountain">⌂</button><button data-act="panR" title="Move right">▶</button>
-      <span></span><button data-act="panB" title="Move back">▼</button><span></span>
+      <span></span><button data-act="panF" title="Move forward"><svg viewBox="0 0 10 10"><path d="M5 1.5 9 8.5H1z"/></svg></button><span></span>
+      <button data-act="panL" title="Move left" class="r270"><svg viewBox="0 0 10 10"><path d="M5 1.5 9 8.5H1z"/></svg></button><button id="home" title="Whole mountain"><svg viewBox="0 0 12 12"><path d="M6 1.5 11 6H9.5v4.5h-7V6H1z"/></svg></button><button data-act="panR" title="Move right" class="r90"><svg viewBox="0 0 10 10"><path d="M5 1.5 9 8.5H1z"/></svg></button>
+      <span></span><button data-act="panB" title="Move back" class="r180"><svg viewBox="0 0 10 10"><path d="M5 1.5 9 8.5H1z"/></svg></button><span></span>
     </div>
     <div class="zoom">
       <button data-act="zoomIn" title="Zoom in">+</button>

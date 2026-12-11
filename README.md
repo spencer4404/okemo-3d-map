@@ -20,7 +20,9 @@ cd web && python -m http.server 8000
 ```
 
 Outputs in `web/data/v2/`: `heights.bin` (low-poly height grid), `inside.bin` (crop mask),
-`surface.png` (painted ground texture), `trees.bin`, `scene.json` (lifts, trail centerlines, labels).
+`surface.png` (painted ground, used from afar and for the minimap), `floor.png` (forest floor only),
+`sdf_a/b/c.png` (distance fields to trail edges, stripes and lift lines, so the shader draws them sharp up close),
+`trees.bin`, `scene.json` (lifts, trail centerlines, labels).
 Trail widths, stripe width, tree spacing and colors are the `GUESS` constants at the top of
 `prep/prep_v2.py`. Runs are drawn wider than life (30-42 m) so little skiers fit later.
 
