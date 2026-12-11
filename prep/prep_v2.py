@@ -212,8 +212,13 @@ def main():
         if len(pts) < 2:
             continue
         if t["poly"]:
-            (gd if p.get("gladed") else td).polygon(pts, fill=255)
-            ed.polygon(pts, fill=255)
+            # Glade areas stay in glade_img only: they keep sparse trees. Putting them in the
+            # edge mask too used to clear every tree and leave bald patches.
+            if p.get("gladed"):
+                gd.polygon(pts, fill=255)
+            else:
+                td.polygon(pts, fill=255)
+                ed.polygon(pts, fill=255)
             continue
         w = (GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36)) / s * SS
         round_line(gd if p.get("gladed") else td, pts, w)
@@ -295,10 +300,29 @@ def main():
     ok &= ed_at > 6
     in_glade = glade_a[ri, ci] > 0.5
     ok &= ~in_glade | (rng.random(tx.size) < GLADE_TREE_KEEP)
-    # small random clearings so the forest isn't uniform
-    clearing = ndimage.gaussian_filter(rng.standard_normal((H // 8 + 1, W // 8 + 1)), 3)
-    ok &= clearing[ri // 8, ci // 8] < np.quantile(clearing, 0.9)
+    # No random clearings: the forest should read as continuous cover off-trail. Variety comes
+    # from size, shade and jitter instead.
     tx, ty = tx[ok], ty[ok]
+    # Fill pass: any off-trail forest pixel still farther than ~1 x spacing from a tree gets one.
+    # Catches gaps left by jitter and slivers between trails, lift lines and the board edge.
+    forest = (np.asarray(Image.fromarray((m * 255).astype(np.uint8)).resize((W, H), Image.NEAREST)) > 0)
+    forest &= (clear < 0.15) & (trail_a < 0.05) & (glade_a < 0.5)
+    for _ in range(3):
+        have = np.zeros((H, W), bool)
+        have[np.clip(((y1 - ty) / s).astype(int), 0, H - 1), np.clip(((tx - x0) / s).astype(int), 0, W - 1)] = True
+        dist = ndimage.distance_transform_edt(~have) * s
+        gap = forest & (dist > sp * 1.05)
+        lab, n = ndimage.label(gap)
+        if n == 0:
+            break
+        # one new tree at the deepest point of each gap blob
+        idx = ndimage.maximum_position(dist, lab, range(1, n + 1))
+        rr = np.array([i[0] for i in idx]); cc = np.array([i[1] for i in idx])
+        nx_ = x0 + (cc + rng.uniform(0.3, 0.7, n)) * s
+        ny_ = y1 - (rr + rng.uniform(0.3, 0.7, n)) * s
+        keep = mask_at(nx_, ny_) & (ndimage.map_coordinates(edge_dist, [(y1 - ny_) / mres, (nx_ - x0) / mres], order=0) > 6)
+        tx, ty = np.concatenate([tx, nx_[keep]]), np.concatenate([ty, ny_[keep]])
+        log(f"tree fill pass: +{int(keep.sum())}")
     elev = ground(tx, ty)
     # smaller trees near the summit (wind-stunted spruce-fir)
     top = float(heights.max())
