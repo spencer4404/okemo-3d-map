@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { MapControls } from 'three/addons/controls/MapControls.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createTrailLabels } from './trail-labels.js';
+import { createSignposts } from './signposts.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $('status').textContent = msg || ''; };
@@ -14,7 +15,7 @@ const DATA = 'data/v2/';
 // Load data
 // ---------------------------------------------------------------------------------------
 const texLoader = new THREE.TextureLoader();
-const [sceneData, heightsBuf, insideBuf, treesBuf, surfaceTex, floorTex, sdfA, sdfB, sdfC] = await Promise.all([
+const [sceneData, heightsBuf, insideBuf, treesBuf, surfaceTex, floorTex, sdfA, sdfB, sdfC, sdfD] = await Promise.all([
   fetch(DATA + 'scene.json').then((r) => r.json()),
   fetch(DATA + 'heights.bin').then((r) => r.arrayBuffer()),
   fetch(DATA + 'inside.bin').then((r) => r.arrayBuffer()),
@@ -24,6 +25,7 @@ const [sceneData, heightsBuf, insideBuf, treesBuf, surfaceTex, floorTex, sdfA, s
   texLoader.loadAsync(DATA + 'sdf_a.png'),
   texLoader.loadAsync(DATA + 'sdf_b.png'),
   texLoader.loadAsync(DATA + 'sdf_c.png'),
+  texLoader.loadAsync(DATA + 'sdf_d.png'), // second shades of green and blue
 ]).catch((err) => {
   status('Could not load data/v2. Run prep/prep_v2.py first, and serve the web folder with a local server.');
   throw err;
@@ -94,7 +96,7 @@ scene.add(sun, sun.target);
 const maxAniso = renderer.capabilities.getMaxAnisotropy();
 for (const t of [surfaceTex, floorTex]) { t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = maxAniso; }
 // Distance fields are data, not colours: no colour conversion, no mipmaps (only used up close).
-for (const t of [sdfA, sdfB, sdfC]) {
+for (const t of [sdfA, sdfB, sdfC, sdfD]) {
   t.colorSpace = THREE.NoColorSpace;
   t.generateMipmaps = false;
   t.minFilter = THREE.LinearFilter;
@@ -132,7 +134,7 @@ const SDF = sceneData.sdf;
 const terrainMat = new THREE.MeshLambertMaterial({ map: surfaceTex, flatShading: true });
 terrainMat.onBeforeCompile = (sh) => {
   Object.assign(sh.uniforms, {
-    floorMap: { value: floorTex }, sdfA: { value: sdfA }, sdfB: { value: sdfB }, sdfC: { value: sdfC },
+    floorMap: { value: floorTex }, sdfA: { value: sdfA }, sdfB: { value: sdfB }, sdfC: { value: sdfC }, sdfD: { value: sdfD },
     sdfSize: { value: new THREE.Vector2(sdfA.image.width, sdfA.image.height) },
     uRange: { value: SDF.range_m }, uStripe: { value: SDF.stripe_width_m },
     uDiamond: { value: (SDF.diamond_m || [4.2, 3.0])[1] },
@@ -140,12 +142,14 @@ terrainMat.onBeforeCompile = (sh) => {
     cLift: { value: new THREE.Color('#e8eef0') }, cGreen: { value: new THREE.Color('#2ea043') },
     cBlue: { value: new THREE.Color('#2062d6') }, cBlack: { value: new THREE.Color('#19191c') },
     cUnknown: { value: new THREE.Color('#828282') },
+    cGreen2: { value: new THREE.Color(SDF.colors?.green2 || '#80c426') },
+    cBlue2: { value: new THREE.Color(SDF.colors?.blue2 || '#40a0ec') },
   });
   sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
-    uniform sampler2D floorMap, sdfA, sdfB, sdfC;
+    uniform sampler2D floorMap, sdfA, sdfB, sdfC, sdfD;
     uniform vec2 sdfSize;
     uniform float uRange, uStripe, uDiamond;
-    uniform vec3 cSnow, cEdge, cLift, cGreen, cBlue, cBlack, cUnknown;
+    uniform vec3 cSnow, cEdge, cLift, cGreen, cBlue, cBlack, cUnknown, cGreen2, cBlue2;
     // 1 inside (d < hw), 0 outside, anti-aliased over about one screen pixel.
     float cover(float d, float hw) { float aa = max(fwidth(d), 1e-4) * 0.75; return 1.0 - smoothstep(hw - aa, hw + aa, d); }
   `).replace('#include <map_fragment>', `#include <map_fragment>
@@ -157,6 +161,7 @@ terrainMat.onBeforeCompile = (sh) => {
         vec3 sa = (texture2D(sdfA, vMapUv).rgb * 255.0 - 128.0) * (uRange / 127.0); // snow, glade, lift
         vec3 sb = texture2D(sdfB, vMapUv).rgb * (2.0 * uRange);                      // green, blue, black
         vec3 sc = texture2D(sdfC, vMapUv).rgb * (2.0 * uRange);                      // double black, unknown, diamonds
+        vec3 sd = texture2D(sdfD, vMapUv).rgb * (2.0 * uRange);                      // green 2, blue 2
         vec3 col = texture2D(floorMap, vMapUv).rgb;
         col = mix(col, cLift, 0.9 * cover(sa.z, 0.0));
         col = mix(col, cEdge, cover(sa.x, 2.5));
@@ -165,7 +170,9 @@ terrainMat.onBeforeCompile = (sh) => {
         float hw = 0.5 * uStripe;
         col = mix(col, cUnknown, cover(sc.y, hw));
         col = mix(col, cGreen, cover(sb.x, hw));
+        col = mix(col, cGreen2, cover(sd.x, hw));
         col = mix(col, cBlue, cover(sb.y, hw));
+        col = mix(col, cBlue2, cover(sd.y, hw));
         col = mix(col, cBlack, cover(sb.z, hw));
         col = mix(col, cBlack, cover(abs(sc.x - 0.8 * uStripe), 0.4 * uStripe));
         col = mix(col, cBlack, cover(sc.z, uDiamond));                                // expert glades
@@ -834,11 +841,13 @@ mini.addEventListener('click', (e) => {
 // ---------------------------------------------------------------------------------------
 // UI and main loop
 // ---------------------------------------------------------------------------------------
+const signposts = createSignposts({ scene, sceneData, groundY });
 function layoutAll() {
   layoutTerrain();
   layoutTrees();
   layoutLifts();
   layoutLabels();
+  signposts.layout();
 }
 layoutAll();
 
@@ -909,4 +918,4 @@ renderer.setAnimationLoop((now) => {
   syncNav();
 });
 status('');
-window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels };
+window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels, signposts };
