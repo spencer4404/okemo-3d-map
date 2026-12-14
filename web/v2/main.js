@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { MapControls } from 'three/addons/controls/MapControls.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createTrailLabels } from './trail-labels.js';
+import { createPeople } from './people.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $('status').textContent = msg || ''; };
@@ -517,7 +518,7 @@ const controls = new MapControls(camera, canvas);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.screenSpacePanning = false;
-controls.minDistance = 120;
+controls.minDistance = 50; // close enough to see the skiers (people are drawn 2x life size, scale.js)
 controls.maxDistance = 11000;
 controls.maxPolarAngle = THREE.MathUtils.degToRad(80);
 controls.zoomToCursor = true;
@@ -893,6 +894,9 @@ addEventListener('resize', () => {
 trailLabels = createTrailLabels({ scene, camera, controls, canvas, sceneData, groundY, onPick: showCard });
 trailLabels.install();
 
+const people = createPeople({ scene, sceneData, world, groundY, surfaceH, camera, controls });
+$('people').addEventListener('change', (e) => people.setVisible(e.target.checked));
+
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.1, (now - last) / 1000);
@@ -903,10 +907,11 @@ renderer.setAnimationLoop((now) => {
   stepKeys(dt);
   stepNav(dt, now);
   controls.update();
+  people.update(dt);
   renderer.render(scene, camera);
   updateLabels();
   drawMinimap();
   syncNav();
 });
 status('');
-window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels };
+window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels, people };
