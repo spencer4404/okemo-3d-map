@@ -5,6 +5,8 @@ import * as THREE from 'three';
 import { MapControls } from 'three/addons/controls/MapControls.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createTrailLabels } from './trail-labels.js';
+import { createVillage, villageLabels } from './village.js';
+import { PROP_SCALE } from './scale.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $('status').textContent = msg || ''; };
@@ -290,11 +292,13 @@ trees.receiveShadow = true;
 }
 scene.add(trees);
 
+let treeBlocked = null; // set once the village exists: no pines through roofs (village.js grows footprints)
 function layoutTrees() {
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
   for (let k = 0; k < nTrees; k++) {
-    const x = TREES[k * 5], z = TREES[k * 5 + 1], sc = TREES[k * 5 + 2];
+    const x = TREES[k * 5], z = TREES[k * 5 + 1];
+    const sc = treeBlocked && treeBlocked(x, z) ? 0 : TREES[k * 5 + 2];
     p.set(x, groundY(x, z) - 0.8, z);
     q.setFromAxisAngle(up, TREES[k * 5 + 3]);
     s.set(sc, sc * (0.9 + 0.2 * TREES[k * 5 + 4]), sc);
@@ -340,11 +344,24 @@ function hut(pos, dir, size, roofColor) {
   return g;
 }
 
+// Lift parts are PROP_SCALE x life, like the buildings and skiers. GUESS: real chair towers are
+// ~9-12 m; at 2x the cable clears the 2x chairs' feet comfortably.
+const PS = PROP_SCALE;
+const CABLE_GAP = 3.4;                  // half the distance between the up and down cables (m)
+const TOWER_H = { chair_lift: 9 * PS, 't-bar': 5.5 * PS };
+const STATION_H = 6 * PS;               // cable height at the bull wheels (2x chairs clear the snow)
+const SAG = 0.012;                      // cable sag, as a share of the span between towers
+MAT.housing = new THREE.MeshLambertMaterial({ color: '#2c3e50', flatShading: true });
+MAT.snow = new THREE.MeshLambertMaterial({ color: '#f7fafc', flatShading: true });
+MAT.concrete = new THREE.MeshLambertMaterial({ color: '#a3a39b', flatShading: true });
+MAT.cover = new THREE.MeshLambertMaterial({ color: '#9ecbe8', transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false });
+
 function layoutLifts() {
   liftGroup.traverse((o) => o.geometry?.dispose()); // materials are shared and kept
   liftGroup.clear();
   world.lifts = [];
-  const steel = [], cables = [], belts = [];
+  const steel = [], cables = [], belts = [], housings = [], snow = [], concrete = [], covers = [];
+  const UPV = new THREE.Vector3(0, 1, 0);
   for (const L of sceneData.lifts) {
     const pts = L.path.map(([x, z]) => new THREE.Vector3(x, groundY(x, z), z));
     if (pts.length < 2) continue;
@@ -352,53 +369,127 @@ function layoutLifts() {
     const dir = top.clone().sub(bottom).setY(0).normalize();
     const side = new THREE.Vector3(dir.z, 0, -dir.x);
     if (L.type === 'magic_carpet') {
+      // the belt, and the clear tunnel that covers Okemo's carpets
       for (let i = 0; i < pts.length - 1; i++) {
-        belts.push(beam(pts[i].clone().setY(pts[i].y + 0.6), pts[i + 1].clone().setY(pts[i + 1].y + 0.6), 2.5, 1));
+        const a = pts[i].clone().setY(pts[i].y + 0.6), b = pts[i + 1].clone().setY(pts[i + 1].y + 0.6);
+        belts.push(beam(a, b, 1.3 * PS, 1));
+        const len = a.distanceTo(b);
+        const g = new THREE.CylinderGeometry(1.25 * PS, 1.25 * PS, len + 0.3, 10, 1, true, -Math.PI / 2, Math.PI)
+          .rotateX(-Math.PI / 2); // axis along z, open side down
+        const m = new THREE.Matrix4().lookAt(a, b, UPV);
+        m.setPosition(a.clone().add(b).multiplyScalar(0.5));
+        covers.push(g.applyMatrix4(m));
       }
       world.lifts.push({ ...L, cable: pts });
       continue;
     }
-    // Towers every ~80 m along the line (GUESS: real spacing varies), stations at both ends.
-    const total = pts.reduce((s, p, i) => (i ? s + p.distanceTo(pts[i - 1]) : 0), 0);
+    // Towers every ~80 m along the line (GUESS: real spacing varies), bull wheels at both ends.
+    const total = pts.reduce((sum, p, i) => (i ? sum + p.distanceTo(pts[i - 1]) : 0), 0);
     const flatLen = Math.hypot(top.x - bottom.x, top.z - bottom.z);
     const nSpan = Math.max(2, Math.round(flatLen / 80));
-    const towerH = L.type === 't-bar' ? 9 : 15;
+    const towerH = TOWER_H[L.type] || TOWER_H.chair_lift;
+    const tbar = L.type === 't-bar';
+    // wide chairs need the up and down cables further apart (a 2x six-pack is ~8 m wide)
+    const gap = Math.max(CABLE_GAP, (L.seats || 0) * 0.68 * PS / 2 + 1.5);
     const tops = [];
-    for (let s = 0; s <= nSpan; s++) {
-      const t = s / nSpan;
+    for (let si = 0; si <= nSpan; si++) {
+      const t = si / nSpan;
       const x = bottom.x + (top.x - bottom.x) * t, z = bottom.z + (top.z - bottom.z) * t;
       const g = groundY(x, z);
-      const isEnd = s === 0 || s === nSpan;
-      const hgt = isEnd ? 9 : towerH;
+      const isEnd = si === 0 || si === nSpan;
+      const hgt = isEnd ? STATION_H : towerH;
       tops.push(new THREE.Vector3(x, g + hgt, z));
-      if (!isEnd) {
-        steel.push(beam(new THREE.Vector3(x, g - 2, z), new THREE.Vector3(x, g + hgt + 0.5, z), 1.4));
-        steel.push(beam(new THREE.Vector3(x, g + hgt, z).addScaledVector(side, -4),
-          new THREE.Vector3(x, g + hgt, z).addScaledVector(side, 4), 0.8));
+      if (isEnd) continue;
+      // footing, a tapered pole, the crossarm and a sheave train under each cable
+      concrete.push(new THREE.BoxGeometry(1.7 * PS, 1.2 * PS, 1.7 * PS).translate(x, g, z));
+      const pole = new THREE.CylinderGeometry(0.32 * PS, 0.5 * PS, hgt + 1, 8).translate(x, g + hgt / 2, z);
+      steel.push(pole);
+      const armHalf = gap + 0.8;
+      const arm0 = new THREE.Vector3(x, g + hgt + 0.3, z).addScaledVector(side, -armHalf);
+      const arm1 = new THREE.Vector3(x, g + hgt + 0.3, z).addScaledVector(side, armHalf);
+      steel.push(beam(arm0, arm1, 0.45 * PS, 0.6 * PS));
+      for (const off of [-gap, gap]) {
+        const c = new THREE.Vector3(x, g + hgt - 0.25 * PS, z).addScaledVector(side, off);
+        housings.push(beam(c.clone().addScaledVector(dir, -1.4 * PS), c.clone().addScaledVector(dir, 1.4 * PS), 0.35 * PS, 0.45 * PS));
       }
+      // a little maintenance ladder up the pole's downhill face
+      const lad = new THREE.Vector3(x, g, z).addScaledVector(dir, -0.55 * PS);
+      steel.push(beam(lad, lad.clone().setY(g + hgt - 0.5), 0.12 * PS, 0.12 * PS));
     }
+    // Cables sag a little between towers. `cable.up/down` keep one point per tower plus the sag
+    // points in between, bottom to top.
     const cable = { up: [], down: [] };
-    for (const [key, off] of [['up', -3.4], ['down', 3.4]]) {
-      for (let s = 0; s < tops.length; s++) {
-        cable[key].push(tops[s].clone().addScaledVector(side, off).setY(tops[s].y - 0.6));
-        if (s) cables.push(beam(cable[key][s - 1], cable[key][s], 0.7));
+    for (const [key, off] of [['up', -gap], ['down', gap]]) {
+      const line = cable[key];
+      for (let si = 0; si < tops.length; si++) {
+        const p = tops[si].clone().addScaledVector(side, off).setY(tops[si].y - 0.6);
+        if (si) {
+          const prev = line[line.length - 1];
+          const span = Math.hypot(p.x - prev.x, p.z - prev.z);
+          for (let k = 1; k < 6; k++) {
+            const u = k / 6;
+            const q = prev.clone().lerp(p, u);
+            q.y -= 4 * SAG * span * u * (1 - u);
+            line.push(q);
+          }
+        }
+        line.push(p);
       }
+      for (let i = 1; i < line.length; i++) cables.push(beam(line[i - 1], line[i], 0.22 * PS));
     }
+    // Bull wheels: a flat wheel in a dark housing at each end, with the cable looping round it.
+    for (const [end, d] of [[tops[0], -1], [tops[tops.length - 1], 1]]) {
+      const c = end.clone().setY(end.y - 0.6);
+      const r = gap;
+      for (let k = 0; k < 10; k++) {
+        const a0 = (k / 10) * Math.PI, a1 = ((k + 1) / 10) * Math.PI;
+        const p0 = c.clone().addScaledVector(side, -r * Math.cos(a0)).addScaledVector(dir, d * r * Math.sin(a0));
+        const p1 = c.clone().addScaledVector(side, -r * Math.cos(a1)).addScaledVector(dir, d * r * Math.sin(a1));
+        cables.push(beam(p0, p1, 0.22 * PS));
+      }
+      const g = groundY(c.x, c.z);
+      // the hood: a round end over the wheel plus a straight section towards the line, like a
+      // detachable lift terminal, on a solid column
+      const hh = 1.6 * PS, R = r + 1.6, run = 7 * PS;
+      const yaw = Math.atan2(dir.x, dir.z);
+      housings.push(new THREE.CylinderGeometry(R, R, hh, 20).translate(c.x, c.y + 0.9 * PS, c.z));
+      const mid = c.clone().addScaledVector(dir, -d * run / 2);
+      housings.push(new THREE.BoxGeometry(2 * R, hh, run).rotateY(yaw).translate(mid.x, c.y + 0.9 * PS, mid.z));
+      snow.push(new THREE.CylinderGeometry(R - 0.1, R + 0.1, 0.4, 20).translate(c.x, c.y + 1.7 * PS + 0.2, c.z));
+      snow.push(new THREE.BoxGeometry(2 * R - 0.2, 0.4, run).rotateY(yaw).translate(mid.x, c.y + 1.7 * PS + 0.2, mid.z));
+      const colAt = c.clone().addScaledVector(dir, -d * run * 0.45);
+      const cg = groundY(colAt.x, colAt.z);
+      concrete.push(new THREE.BoxGeometry(2.2 * PS, c.y - cg + 1, 2.6 * PS).rotateY(yaw)
+        .translate(colAt.x, (c.y + cg) / 2, colAt.z));
+      concrete.push(new THREE.BoxGeometry(2 * r + 4, 0.8, 2 * r + 4).translate(c.x, g + 0.1, c.z));
+    }
+    // Operator huts beside the stations (offset to the side so they don't sit on the line).
     const big = L.type === 'chair_lift' && /express|six|quad|summit/i.test(L.name || '');
-    // GUESS: terminals drawn about 1.5x life size so they read as landmarks.
-    liftGroup.add(hut(bottom, dir, big ? [26, 11, 18] : [18, 9, 14]));
-    liftGroup.add(hut(top, dir, big ? [22, 10, 16] : [15, 8, 12]));
+    const hs = PS / 1.5; // huts were drawn 1.5x life before PROP_SCALE
+    const hutAt = (p, size) => {
+      const q = p.clone().addScaledVector(side, -(gap + size[0] * hs / 2 + 3));
+      q.y = groundY(q.x, q.z);
+      return hut(q, dir, size.map((v) => v * hs * 0.6));
+    };
+    liftGroup.add(hutAt(bottom, big ? [26, 11, 18] : [18, 9, 14]));
+    liftGroup.add(hutAt(top, big ? [22, 10, 16] : [15, 8, 12]));
     world.lifts.push({ ...L, cable, towers: tops, length: total });
   }
   const add = (geos, mat, shadow = true) => {
     if (!geos.length) return;
-    const mesh = new THREE.Mesh(mergeGeometries(geos), mat);
+    const mesh = new THREE.Mesh(mergeGeometries(geos.map((g) => (g.index ? g.toNonIndexed() : g))
+      .map((g) => { g.deleteAttribute('uv'); return g; })), mat);
     mesh.castShadow = shadow;
+    mesh.receiveShadow = true;
     liftGroup.add(mesh);
   };
   add(steel, MAT.steel);
   add(cables, MAT.cable, false);
   add(belts, MAT.belt);
+  add(housings, MAT.housing);
+  add(snow, MAT.snow);
+  add(concrete, MAT.concrete);
+  add(covers, MAT.cover, false);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -421,6 +512,9 @@ for (const L of sceneData.lifts) {
   const mid = L.path[Math.floor(L.path.length / 2)];
   labels.push({ name: L.name, kind: 'lift', icon: 'lift', at: mid, priority: 1e6 + (L.length_m || 0), info: L });
 }
+for (const v of villageLabels(sceneData)) {
+  labels.push({ name: v.name, kind: 'village', icon: 'village', at: v.at, priority: 5e5, info: { village: true } });
+}
 labels.sort((a, b) => b.priority - a.priority);
 for (const l of labels) {
   const el = document.createElement('div');
@@ -434,7 +528,8 @@ for (const l of labels) {
   l.pos = new THREE.Vector3();
 }
 function layoutLabels() {
-  for (const l of labels) l.pos.set(l.at[0], groundY(l.at[0], l.at[1]) + (l.kind === 'lift' ? 34 : 20), l.at[1]);
+  const lift = { lift: 34, village: 30 };
+  for (const l of labels) l.pos.set(l.at[0], groundY(l.at[0], l.at[1]) + (lift[l.kind] || 20), l.at[1]);
 }
 let labelsOn = true;
 let trailLabels = null; // names painted along the trails when zoomed in (trail-labels.js), set up below
@@ -498,7 +593,7 @@ const DIFF = { green: 'Easier', blue: 'More difficult', black: 'Most difficult',
 const LIFT_TYPE = { chair_lift: 'Chairlift', 't-bar': 'T-bar', magic_carpet: 'Carpet' };
 function showCard(l, at) { // at: where to fly to (defaults to the name's anchor)
   const p = l.info || {};
-  const rows = l.kind === 'lift'
+  const rows = l.kind === 'village' ? [['Base area', 'Lodges, inns and slopeside homes']] : l.kind === 'lift'
     ? [['Type', `${LIFT_TYPE[p.type] || p.type}${p.seats ? ` (${p.seats} seats)` : ''}`], ['Length', ft(p.length_m)], ['Vertical', ft(p.vertical_m)]]
     : [['Rating', `${DIFF[p.difficulty] || '–'}${p.gladed ? ' (glade)' : ''}`], ['Length', ft(p.length_m)], ['Vertical', ft(p.vertical_m)]];
   const card = $('card');
@@ -834,10 +929,13 @@ mini.addEventListener('click', (e) => {
 // ---------------------------------------------------------------------------------------
 // UI and main loop
 // ---------------------------------------------------------------------------------------
+const village = createVillage({ scene, sceneData, groundY });
+treeBlocked = (x, z) => village.blocked(x, z, 6);
 function layoutAll() {
   layoutTerrain();
   layoutTrees();
   layoutLifts();
+  village.layout();
   layoutLabels();
 }
 layoutAll();
@@ -858,6 +956,7 @@ function applyExag() { // rebuilding 50k trees is heavy, so at most once per fra
   t.y += dy; camera.position.y += dy;
 }
 $('trees').addEventListener('change', (e) => { trees.visible = e.target.checked; });
+$('villages').addEventListener('change', (e) => { village.group.visible = e.target.checked; });
 $('labelsOn').addEventListener('change', (e) => { labelsOn = e.target.checked; });
 
 function watchDpr() { // fires when the window moves to a screen with a different pixel density
@@ -902,6 +1001,7 @@ renderer.setAnimationLoop((now) => {
   followGround(dt);
   stepKeys(dt);
   stepNav(dt, now);
+  village.update(now / 1000);
   controls.update();
   renderer.render(scene, camera);
   updateLabels();
@@ -909,4 +1009,4 @@ renderer.setAnimationLoop((now) => {
   syncNav();
 });
 status('');
-window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels };
+window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels, village };

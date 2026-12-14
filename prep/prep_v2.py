@@ -50,13 +50,21 @@ STRIPE_WIDTH_M = 4.5        # the difficulty stripe down the middle
 GLADE_DASH_M = (14.0, 10.0)  # glade dashes: on, off
 DIAMOND_M = (4.2, 3.0)      # expert glades: diamond half-length along the run, half-width across
 DIAMOND_SPACING_M = 13.0
-LIFT_CLEARING_M = 16        # cleared corridor under each lift
+LIFT_CLEARING_M = 34        # cleared corridor under each lift (wide enough for 2x chairs to swing through)
 CROP_BUFFER_M = 260         # how much forest to keep around the runs and lifts
 PAD_M = 400                 # extra margin around the runs before cropping
 TREE_SPACING_M = 13.0       # jittered grid spacing for pines
 GLADE_TREE_KEEP = 0.22      # share of trees kept inside glades
 SDF_M_PER_PX = 2.0          # distance-field resolution (edges stay sharp well below this)
 SDF_RANGE_M = 16.0          # distances are stored in +-16 m (signed) or 0-32 m (unsigned)
+# Villages (web/data/village.geojson from prep_village.py): buildings this close to a run or
+# lift are "part of the resort" and pull the board's edge out to include them.
+VILLAGE_REACH_M = 380
+VILLAGE_BUFFER_M = 90       # forest kept around those buildings before the edge
+ROAD_REACH_M = 260         # roads drawn only this close to a village building
+BUILDING_CLEAR_M = 9        # no pines this close to a footprint (houses are drawn ~1.4x wide)
+ROAD_WIDTH_M = {"motorway": 14, "trunk": 12, "primary": 11, "secondary": 10, "tertiary": 9,
+                "residential": 8, "unclassified": 7, "living_street": 7, "service": 6, "track": 4}
 
 COLORS = {
     "floor": (196, 211, 208),        # snowy forest floor between the pines
@@ -119,7 +127,8 @@ def main():
     L = [{"xy": proj(ln), "p": f["properties"]} for f in lifts for ln in lines_of(f["geometry"])]
     A = [proj(ln) for f in areas for ln in lines_of(f["geometry"])]
 
-    allxy = np.vstack([t["xy"] for t in T] + [l["xy"] for l in L])
+    V = load_village(WEB_DATA / "village.geojson", proj, T, L)
+    allxy = np.vstack([t["xy"] for t in T] + [l["xy"] for l in L] + [b["xy"] for b in V["buildings"]])
     dem = rasterio.open(DEM_PATH)
     x0 = max(allxy[:, 0].min() - PAD_M, dem.bounds.left + 50)
     x1 = min(allxy[:, 0].max() + PAD_M, dem.bounds.right - 50)
@@ -176,6 +185,10 @@ def main():
     for t in T + L:
         r = CROP_BUFFER_M / mres
         for (ux, uy) in px(t["xy"], k)[:: max(1, len(t["xy"]) - 1)]:
+            md.ellipse([ux - r, uy - r, ux + r, uy + r], fill=255)
+    r = VILLAGE_BUFFER_M / mres
+    for b in V["buildings"]:
+        for (ux, uy) in px(b["xy"], k):
             md.ellipse([ux - r, uy - r, ux + r, uy + r], fill=255)
     m = np.array(mimg) > 0
     disk = lambda r: (np.hypot(*np.mgrid[-r:r + 1, -r:r + 1]) <= r)
@@ -308,6 +321,53 @@ def main():
     write_distance_fields(T, L, x0, y1, W * s, H * s, SDF_M_PER_PX)
     log(f"distance fields at {SDF_M_PER_PX} m/px")
 
+    # --- villages: roads to draw, and ground cleared of trees under buildings and roads --
+    def local(xy):
+        return [[round(float(x - cx), 1), round(float(cy - y), 1)] for x, y in xy]
+
+    def resample(xy, step):
+        seg = np.hypot(*np.diff(xy, axis=0).T)
+        dist = np.concatenate([[0], np.cumsum(seg)])
+        if dist[-1] == 0:
+            return xy, dist
+        n = max(2, int(dist[-1] // step) + 1)
+        d = np.linspace(0, dist[-1], n)
+        return np.column_stack([np.interp(d, dist, xy[:, 0]), np.interp(d, dist, xy[:, 1])]), d
+
+    def on_board(xy):
+        return mask_at(xy[:, 0], xy[:, 1])
+
+    # Roads: only village streets. Pieces on trail snow are winter runs (Okemo's summer toll road
+    # is Upper Mountain Road in winter), and forest tracks far from houses are left out.
+    from scipy.spatial import cKDTree
+    bt = cKDTree(np.vstack([b["xy"].mean(axis=0) for b in V["buildings"]])) if V["buildings"] else None
+    roads_out = []
+    for rd in V["roads"]:
+        if rd["class"] == "track" or bt is None:
+            continue
+        xy, _ = resample(rd["xy"], 8.0)
+        ci_ = np.clip(((xy[:, 0] - x0) / s).astype(int), 0, W - 1)
+        ri_ = np.clip(((y1 - xy[:, 1]) / s).astype(int), 0, H - 1)
+        ok = on_board(xy) & (edge_a[ri_, ci_] < 0.3) & (glade_a[ri_, ci_] < 0.3) & (bt.query(xy)[0] < ROAD_REACH_M)
+        # split into the runs of consecutive on-board points
+        start = None
+        for i, o in enumerate(list(ok) + [False]):
+            if o and start is None:
+                start = i
+            elif not o and start is not None:
+                if i - start >= 4:
+                    roads_out.append({"class": rd["class"], "name": rd["name"],
+                                      "width_m": ROAD_WIDTH_M.get(rd["class"], 6), "path": local(xy[start:i])})
+                start = None
+
+    built_img = Image.new("L", (W * SS, H * SS), 0)
+    bd = ImageDraw.Draw(built_img)
+    for b in V["buildings"]:
+        bd.polygon(px(b["xy"], SS), fill=255, outline=255, width=max(1, int(2 * BUILDING_CLEAR_M / s * SS)))
+    for rd in roads_out:
+        round_line(bd, px([(cx + a, cy - b_) for a, b_ in rd["path"]], SS), (rd["width_m"] + 6) / s * SS)
+    built_a = arr(built_img)
+
     # --- pine trees -----------------------------------------------------------------
     sp = TREE_SPACING_M
     tx, ty = np.meshgrid(np.arange(x0, x1, sp), np.arange(y0, y1, sp))
@@ -316,7 +376,7 @@ def main():
     ci = np.clip(((tx - x0) / s).astype(int), 0, W - 1)
     ri = np.clip(((y1 - ty) / s).astype(int), 0, H - 1)
     # keep clear of trail edges (with a little margin) and lift corridors
-    clear = ndimage.maximum_filter(np.maximum(edge_a, lift_a), size=3)
+    clear = ndimage.maximum_filter(np.maximum(np.maximum(edge_a, lift_a), built_a), size=3)
     ok = mask_at(tx, ty) & (clear[ri, ci] < 0.15) & (trail_a[ri, ci] < 0.05)
     # thin out near the crop edge so the board edge doesn't look like a wall of trees
     edge_dist = ndimage.distance_transform_edt(m) * mres
@@ -362,18 +422,6 @@ def main():
     inside.tofile(OUT / "inside.bin")
 
     # --- scene.json: lifts, trails, labels ---------------------------------------------
-    def local(xy):
-        return [[round(float(x - cx), 1), round(float(cy - y), 1)] for x, y in xy]
-
-    def resample(xy, step):
-        seg = np.hypot(*np.diff(xy, axis=0).T)
-        dist = np.concatenate([[0], np.cumsum(seg)])
-        if dist[-1] == 0:
-            return xy, dist
-        n = max(2, int(dist[-1] // step) + 1)
-        d = np.linspace(0, dist[-1], n)
-        return np.column_stack([np.interp(d, dist, xy[:, 0]), np.interp(d, dist, xy[:, 1])]), d
-
     lifts_out = []
     for l in L:
         p = l["p"]
@@ -396,6 +444,18 @@ def main():
             "width_m": GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36),
             "path": local(xy),  # top -> bottom as mapped in OSM (usually downhill)
         })
+
+    # Villages: footprints, roads (only the pieces on the board) and named places.
+    buildings_out = []
+    for b in V["buildings"]:
+        if on_board(b["xy"]).mean() < 0.5:
+            continue
+        p = b["p"]
+        buildings_out.append({"fp": local(b["xy"][:-1]), "h": p.get("height_m"), "floors": p.get("floors"),
+                              "name": p.get("name"), "class": p.get("class"), "roof": p.get("roof_shape")})
+    places_out = [{"name": p["name"], "category": p["category"], "at": local(p["xy"])[0]}
+                  for p in V["places"] if on_board(p["xy"]).all()]
+    log(f"village: {len(buildings_out)} buildings, {len(roads_out)} road pieces, {len(places_out)} places on the board")
 
     # One label per trail name, on its longest piece, a third of the way down.
     best = {}
@@ -428,13 +488,42 @@ def main():
         "lifts": lifts_out,
         "trails": trails_out,
         "labels": labels,
+        "buildings": buildings_out,
+        "roads": roads_out,
+        "places": places_out,
         "sources": [
             "Elevation: USGS 3D Elevation Program 1 m DEM, VT_Statewide_A23 (public domain)",
             "Runs and lifts: (c) OpenStreetMap contributors, ODbL",
-        ],
+        ] + (["Buildings, roads and places: Overture Maps Foundation (OpenStreetMap, Esri Community Maps, Microsoft)"]
+             if V["buildings"] else []),
     }
     (OUT / "scene.json").write_text(json.dumps(scene, separators=(",", ":")))
     log("wrote", OUT.relative_to(ROOT))
+
+
+def load_village(path, proj, T, L):
+    """Buildings near the runs and lifts, plus roads and places, from village.geojson."""
+    out = {"buildings": [], "roads": [], "places": []}
+    if not path.exists():
+        log("no village.geojson (run prep/prep_village.py); board without villages")
+        return out
+    from shapely.geometry import LineString, Point
+    from shapely.strtree import STRtree
+    ski = [LineString(t["xy"]) for t in T if len(t["xy"]) > 1] + [LineString(l["xy"]) for l in L if len(l["xy"]) > 1]
+    tree = STRtree(ski)
+    feats = json.loads(path.read_text())["features"]
+    for f in feats:
+        p, g = f["properties"], f["geometry"]
+        if p["kind"] == "building" and g["type"] == "Polygon":
+            xy = proj(g["coordinates"][0])
+            if tree.query(Point(xy.mean(axis=0)), predicate="dwithin", distance=VILLAGE_REACH_M).size:
+                out["buildings"].append({"xy": xy, "p": p})
+        elif p["kind"] == "road" and g["type"] == "LineString":
+            out["roads"].append({"xy": proj(g["coordinates"]), "class": p.get("class"), "name": p.get("name")})
+        elif p["kind"] == "place" and p.get("name"):
+            out["places"].append({"xy": proj([g["coordinates"]]), "name": p["name"], "category": p.get("category")})
+    log(f"village: {len(out['buildings'])} buildings within {VILLAGE_REACH_M} m of the runs and lifts")
+    return out
 
 
 def _seg_min(field, lines, x0, y1, s, offset=0.0, reach=34.0):

@@ -19,6 +19,7 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
   border: 5px solid transparent; border-top-color: #fff; border-bottom: 0;
 }
 .lbl.lift { background: #c8372d; color: #fff; border-color: #fff; }
+.lbl.village { background: #fff7e6; color: #6b3d1f; border-color: #e0b77a; font-style: italic; }
 .lbl:hover { z-index: 5; filter: brightness(1.05); }
 
 /* Difficulty icons, drawn in CSS (no resort art) */
@@ -35,6 +36,9 @@ body { background: linear-gradient(#8fc3ec 0%, #cfe6f7 55%, #eef5fa 100%); color
 .ic.unknown { background: #888; border-radius: 3px; }
 .ic.lift { background: #c8372d; border-radius: 3px; border: 2px solid #fff; box-shadow: 0 0 0 1px #c8372d; }
 .lbl.lift .ic.lift { box-shadow: none; }
+/* a little house: square body with a pointed roof */
+.ic.village { width: 12px; height: 12px; background: linear-gradient(#0000 45%, #a0522d 45%); }
+.ic.village::before { content: ''; position: absolute; left: -1px; top: -1px; border: 7px solid transparent; border-bottom: 6px solid #7a2e2a; border-top: 0; }
 
 #panel {
   position: fixed; top: 14px; left: 14px; width: 244px; padding: 14px 16px;
