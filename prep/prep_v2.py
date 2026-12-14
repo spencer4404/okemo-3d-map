@@ -40,6 +40,8 @@ from scipy.spatial import cKDTree
 
 from imagery import forest_probability
 
+from junctions import plan_stripes
+
 ROOT = Path(__file__).resolve().parent.parent
 DEM_PATH = ROOT / "data" / "dem_okemo_2m_utm18n.tif"
 WEB_DATA = ROOT / "web" / "data"
@@ -98,6 +100,14 @@ COLORS = {
     "black": (25, 25, 28),
     "double_black": (25, 25, 28),
     "unknown": (130, 130, 130),
+    # second tones, for a run that touches another run of the same difficulty
+    "green2": (104, 178, 30),
+    "blue2": (64, 160, 236),
+}
+
+# Ratings OSM is missing or has wrong, from Spencer (who skis there) or the resort trail map.
+DIFFICULTY_OVERRIDES = {
+    "Fisher Cat Slide": "black",   # Spencer: a black glade; OSM has no rating, so it drew grey
 }
 
 
@@ -142,7 +152,9 @@ def main():
     # Project everything once.
     T = []
     for f in trails:
-        p = f["properties"]
+        p = dict(f["properties"])
+        if p.get("name") in DIFFICULTY_OVERRIDES:
+            p["difficulty"] = DIFFICULTY_OVERRIDES[p["name"]]
         for ln in lines_of(f["geometry"]):
             T.append({"xy": proj(ln), "poly": f["geometry"]["type"].endswith("Polygon"), "p": p})
     L = [{"xy": proj(ln), "p": f["properties"]} for f in lifts for ln in lines_of(f["geometry"])]
@@ -339,23 +351,26 @@ def main():
     img = blend(img, np.maximum(glade_a * 0.85, 0), COLORS["snow"])
     img = blend(img, trail_a, COLORS["snow"])
 
+    # Stripes are planned per junction: runs that meet a through run stop short of it.
+    PIECES, NODES = plan_stripes(T, STRIPE_WIDTH_M, lambda t: t["p"].get("difficulty"))
+    log(f"junctions: {len(NODES)} nodes, {sum(len(n['stop']) for n in NODES)} stripe ends trimmed")
+
     # Difficulty stripes: easiest first so harder runs sit on top where they cross.
     order = {"unknown": 0, "green": 1, "blue": 2, "black": 3, "double_black": 4}
     stripes = Image.new("RGBA", (W * SS, H * SS), (0, 0, 0, 0))
     sd = ImageDraw.Draw(stripes)
     sw = STRIPE_WIDTH_M / s * SS
-    for t in sorted(T, key=lambda t: order.get(t["p"].get("difficulty"), 0)):
-        if t["poly"]:
-            continue
-        p = t["p"]
+    for pc in sorted(PIECES, key=lambda pc: order.get(T[pc["t"]]["p"].get("difficulty"), 0)):
+        p = T[pc["t"]]["p"]
         d = p.get("difficulty", "unknown")
-        col = COLORS.get(d, COLORS["unknown"]) + (255,)
-        pts = px(t["xy"], SS)
+        tone_d = d + "2" if pc["tone"] and d + "2" in COLORS and not p.get("gladed") else d
+        col = COLORS.get(tone_d, COLORS["unknown"]) + (255,)
+        pts = px(pc["xy"], SS)
         if len(pts) < 2:
             continue
         if p.get("gladed") and d == "double_black":
             # expert glades: a dotted line of small diamonds
-            for (cxm, cym), (tx_, ty_) in diamond_centres(t["xy"]):
+            for (cxm, cym), (tx_, ty_) in diamond_centres(pc["xy"]):
                 a_, b_ = DIAMOND_M
                 corners = [(cxm + tx_ * a_, cym + ty_ * a_), (cxm - ty_ * b_, cym + tx_ * b_),
                            (cxm - tx_ * a_, cym - ty_ * a_), (cxm + ty_ * b_, cym - tx_ * b_)]
@@ -387,7 +402,7 @@ def main():
         .save(OUT / "floor.png", optimize=True)
 
     # --- distance fields: crisp trail edges and stripes at any zoom --------------------
-    write_distance_fields(T, L, x0, y1, W * s, H * s, SDF_M_PER_PX)
+    write_distance_fields(T, L, PIECES, x0, y1, W * s, H * s, SDF_M_PER_PX)
     log(f"distance fields at {SDF_M_PER_PX} m/px")
 
     # --- villages: roads to draw, and ground cleared of trees under buildings and roads --
@@ -523,7 +538,8 @@ def main():
         })
 
     trails_out = []
-    for t in T:
+    tone_of = {pc["t"]: pc["tone"] for pc in PIECES}
+    for ti, t in enumerate(T):
         if t["poly"]:
             continue
         p = t["p"]
@@ -535,6 +551,7 @@ def main():
             "length_m": p.get("length_m"), "vertical_m": p.get("vertical_m"),
             "width_m": GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36),
             "widths": [round(float(w), 1) for w in widths],  # drawn width (m) at each path point
+            "tone": tone_of.get(ti, 0),  # 1 = second shade (touches a same-colour run)
             "path": local(xy),  # top -> bottom as mapped in OSM (usually downhill)
         })
 
@@ -572,12 +589,23 @@ def main():
         "grid": {"nx": nx, "ny": ny, "cell": c, "x0": round(x0 - cx, 2), "z0": round(cy - y1, 2)},
         "texture": {"file": "surface.png", "width": W, "height": H, "m_per_px": s},
         "floor": "floor.png",
-        "sdf": {"files": ["sdf_a.png", "sdf_b.png", "sdf_c.png"], "m_per_px": SDF_M_PER_PX,
-                "channels": [["snow", "glade", "lift"], ["green", "blue", "black"], ["double_black", "unknown", "glade_diamonds"]],
+        "sdf": {"files": ["sdf_a.png", "sdf_b.png", "sdf_c.png", "sdf_d.png"], "m_per_px": SDF_M_PER_PX,
+                "channels": [["snow", "glade", "lift"], ["green", "blue", "black"], ["double_black", "unknown", "glade_diamonds"],
+                             ["green2", "blue2", "unused"]],
+                "colors": {k: "#%02x%02x%02x" % COLORS[k] for k in ("green", "blue", "black", "unknown", "green2", "blue2")},
                 "signed": ["snow", "glade", "lift"], "range_m": SDF_RANGE_M,
                 "stripe_width_m": STRIPE_WIDTH_M, "diamond_m": list(DIAMOND_M)},
         "min_h": float(heights[inside > 0].min()), "max_h": float(heights.max()),
         "trees": {"file": "trees.bin", "count": int(len(trees)), "fields": ["x", "z", "scale", "rot", "shade"]},
+        "junctions": [{"at": local([n["at"]])[0],
+                       "through": sorted({T[i]["p"].get("name") or "" for i in n["through"]}),
+                       "stop": sorted({T[i]["p"].get("name") or "" for i in n["stop"]}),
+                       # a sign post where each stopping run's stripe ends: at, dir (toward the
+                       # junction, local x/z), and the run it belongs to
+                       "signs": [{"at": local([g["at"]])[0], "dir": [round(g["dir"][0], 3), round(-g["dir"][1], 3)],
+                                  "name": T[g["t"]]["p"].get("name"), "difficulty": T[g["t"]]["p"].get("difficulty"),
+                                  "gladed": bool(T[g["t"]]["p"].get("gladed"))} for g in n["signs"]]}
+                      for n in NODES if n["stop"]],
         "lifts": lifts_out,
         "trails": trails_out,
         "labels": labels,
@@ -772,11 +800,11 @@ def _poly_signed(field, rings, x0, y1, s):
     np.minimum(field, np.where(inside, -dist, dist), out=field)
 
 
-def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
+def write_distance_fields(T, L, PIECES, x0, y1, width_m, height_m, s):
     Ww, Hh = int(round(width_m / s)), int(round(height_m / s))
     big = lambda: np.full((Hh, Ww), 1e9, np.float32)
     snow, glade, lift = big(), big(), big()
-    stripe = {k: big() for k in ("green", "blue", "black", "double_black", "unknown")}
+    stripe = {k: big() for k in ("green", "blue", "black", "double_black", "unknown", "green2", "blue2")}
     diamond = big()  # diamond-shaped distance (metres across) to expert-glade diamonds
     for t in T:
         p = t["p"]
@@ -787,7 +815,13 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
         if len(t["xy"]) < 2:
             continue
         _seg_min(glade if gl else snow, [t["xy"]], x0, y1, s, offset=t["w"] / 2)
+    for pc in PIECES:  # stripes, trimmed at junctions
+        p = T[pc["t"]]["p"]
+        gl = bool(p.get("gladed"))
         d = p.get("difficulty") if p.get("difficulty") in stripe else "unknown"
+        if pc["tone"] and not gl and d + "2" in stripe:
+            d = d + "2"
+        t = {"xy": pc["xy"]}
         if gl:  # dashed stripe: distance to the dashes
             # Glades get dashes; expert glades get diamonds (two offset stripes would outline each
             # dash and look hollow).
@@ -806,7 +840,8 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
     unsigned = lambda a: np.clip(np.round(a * (255 / (2 * R))), 0, 255).astype(np.uint8)
     for name, chans in (("sdf_a.png", (signed(snow), signed(glade), signed(lift))),
                         ("sdf_b.png", (unsigned(stripe["green"]), unsigned(stripe["blue"]), unsigned(stripe["black"]))),
-                        ("sdf_c.png", (unsigned(stripe["double_black"]), unsigned(stripe["unknown"]), unsigned(diamond)))):
+                        ("sdf_c.png", (unsigned(stripe["double_black"]), unsigned(stripe["unknown"]), unsigned(diamond))),
+                        ("sdf_d.png", (unsigned(stripe["green2"]), unsigned(stripe["blue2"]), unsigned(big())))):
         Image.fromarray(np.dstack(chans), "RGB").save(OUT / name, optimize=True)
 
 
