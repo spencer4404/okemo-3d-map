@@ -7,6 +7,7 @@ Reads what prep_data.py already made:
   web/data/trails.geojson        OSM runs
   web/data/lifts.geojson         OSM lifts
   web/data/ski_area.geojson      OSM ski area outline
+  data/forest_s2_10m.tif         tree cover from Sentinel-2 imagery (prep/imagery.py fetches and caches it)
 
 Writes web/data/v2/:
   heights.bin    Float32 grid of ground heights (m), row 0 = north edge, low-poly resolution
@@ -35,6 +36,9 @@ import rasterio
 from PIL import Image, ImageDraw, ImageFilter
 from pyproj import Transformer
 from scipy import ndimage
+from scipy.spatial import cKDTree
+
+from imagery import forest_probability
 
 ROOT = Path(__file__).resolve().parent.parent
 DEM_PATH = ROOT / "data" / "dem_okemo_2m_utm18n.tif"
@@ -55,6 +59,23 @@ CROP_BUFFER_M = 260         # how much forest to keep around the runs and lifts
 PAD_M = 400                 # extra margin around the runs before cropping
 TREE_SPACING_M = 13.0       # jittered grid spacing for pines
 GLADE_TREE_KEEP = 0.22      # share of trees kept inside glades
+GLADE_LANE_M = 5.0          # ...but none within this of a glade's centreline
+# Tree strips between trails. Where two runs are closer than their drawn widths allow and the
+# satellite imagery shows forest between them (e.g. Jolly Green Giant and Searle's Way), both are
+# drawn narrower so a strip of trees separates them, as on the real mountain.
+TREE_STRIP_M = 15.0         # strip width we aim for between neighbouring runs
+MIN_STRIP_M = 10.0          # never squeeze a real strip narrower than this (one row of pines)
+MAX_SHIFT_M = 8.0           # a minor run may be nudged this far sideways to make room for a strip
+TREE_CLEAR_M = 4.5          # pine trunks stay this far from trail snow (branches may overhang a little)
+MIN_TRAIL_W_M = 20.0        # never draw a run narrower than this...
+MIN_GLADE_W_M = 14.0        # ...or a glade narrower than this
+FOREST_MIN = 0.5            # imagery forest probability that counts as trees
+# Large open areas in the imagery away from the runs (base lodges, lots, fields) get no trees.
+OPEN_MAX = 0.2              # forest probability below this is open ground
+OPEN_MIN_AREA_M2 = 2500.0   # ignore smaller openings (mixed pixels, small yards)
+OPEN_TRAIL_MARGIN_M = 20.0  # ...and anything this close to trail snow (imagery blurs trail edges)
+OPEN_CLEAR = 0.12           # except where the imagery is clearly open:
+OPEN_CLEAR_MARGIN_M = 4.0   # then only this margin from trail snow
 SDF_M_PER_PX = 2.0          # distance-field resolution (edges stay sharp well below this)
 SDF_RANGE_M = 16.0          # distances are stored in +-16 m (signed) or 0-32 m (unsigned)
 # Villages (web/data/village.geojson from prep_village.py): buildings this close to a run or
@@ -140,6 +161,20 @@ def main():
     x1, y0 = x0 + (nx - 1) * c, y1 - (ny - 1) * c
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     log(f"extent {x1 - x0:.0f} x {y1 - y0:.0f} m, grid {nx} x {ny} at {c} m")
+
+    # Tree cover from satellite imagery, sampled at UTM points.
+    forest, ftr, _ = forest_probability()
+    finv = ~ftr
+
+    def forest_at(x, y):
+        cc, rr = finv * (np.asarray(x, float), np.asarray(y, float))
+        return ndimage.map_coordinates(forest, [np.asarray(rr) - 0.5, np.asarray(cc) - 0.5], order=1, mode="nearest")
+
+    # Runs get a width per vertex (every 5 m), narrowed where a tree strip should separate them.
+    for t in T:
+        if not t["poly"] and len(t["xy"]) > 1:
+            t["xy"] = densify(t["xy"], 5.0)
+    trail_widths(T, forest_at)
 
     # --- low-poly heights: smooth the 2 m DEM, then sample at the coarse grid ---------
     z = dem.read(1).astype(np.float32)
@@ -227,6 +262,14 @@ def main():
         for (ux, uy) in (pts[0], pts[-1]):
             draw.ellipse([ux - r, uy - r, ux + r, uy + r], fill=fill)
 
+    def var_line(draw, pts, widths, fill=255):
+        """Polyline with a width per vertex: each segment at its mean width, round joins."""
+        for k in range(len(pts) - 1):
+            draw.line([pts[k], pts[k + 1]], fill=fill, width=max(1, int(round((widths[k] + widths[k + 1]) / 2))))
+        for (ux, uy), wk in zip(pts, widths):
+            r = wk / 2
+            draw.ellipse([ux - r, uy - r, ux + r, uy + r], fill=fill)
+
     for t in T:
         p = t["p"]
         pts = px(t["xy"], SS)
@@ -241,9 +284,9 @@ def main():
                 td.polygon(pts, fill=255)
                 ed.polygon(pts, fill=255)
             continue
-        w = (GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36)) / s * SS
-        round_line(gd if p.get("gladed") else td, pts, w)
-        round_line(ed, pts, w + 5 / s * SS)
+        w = t["w"] / s * SS
+        var_line(gd if p.get("gladed") else td, pts, w)
+        var_line(ed, pts, w + 5 / s * SS)
     for l in L:
         pts = px(l["xy"], SS)
         round_line(ld, pts, LIFT_CLEARING_M / s * SS)
@@ -252,6 +295,31 @@ def main():
         return np.asarray(img.resize((W, H), Image.LANCZOS), dtype=np.float32) / 255.0
 
     trail_a, edge_a, glade_a, lift_a = arr(trail_img), arr(edge_img), arr(glade_img), arr(lift_img)
+
+    def open_ground_mask():
+        """Texture-grid mask of big openings in the imagery that are not runs or lift lines."""
+        gx_ = x0 + (np.arange(W) + 0.5) * s
+        gy_ = y1 - (np.arange(H) + 0.5) * s
+        GX_, GY_ = np.meshgrid(gx_, gy_)
+        fv = forest_at(GX_.ravel(), GY_.ravel()).reshape(H, W)
+        # Openings big enough to be real (lodges, lots, fields, wide slopes), measured before the
+        # runs are taken out, so open snow between two runs counts too.
+        op = ndimage.binary_opening(fv < OPEN_MAX, iterations=2)
+        lab, n = ndimage.label(op)
+        if n:
+            big = ndimage.sum(op, lab, range(1, n + 1)) * s * s >= OPEN_MIN_AREA_M2
+            op = np.concatenate([[False], big])[lab]
+        # Imagery blurs run edges, so keep a margin from the runs; where it is clearly open
+        # (summit area, wide snowfields, open slope between runs) a small one will do.
+        runs = np.maximum(np.maximum(trail_a, glade_a), lift_a) > 0.5
+        run_d = ndimage.distance_transform_edt(~runs) * s
+        op &= run_d >= np.where(fv < OPEN_CLEAR, OPEN_CLEAR_MARGIN_M, OPEN_TRAIL_MARGIN_M)
+        log(f"open ground (imagery): {op.sum() * s * s / 1e4:.1f} ha")
+        return op
+
+    open_ground = open_ground_mask()
+    # Open ground reads as a snowfield on the forest floor, not as a hole in the forest.
+    open_soft = ndimage.gaussian_filter(open_ground.astype(np.float32), 2)
 
     # --- paint the ground texture ------------------------------------------------------
     noise = ndimage.gaussian_filter(rng.standard_normal((H, W)).astype(np.float32), 4)
@@ -265,6 +333,7 @@ def main():
         a = np.clip(a, 0, 1)[..., None]
         return img * (1 - a) + np.array(color, np.float32) * a
 
+    img = blend(img, open_soft * 0.8, COLORS["snow_edge"])
     img = blend(img, lift_a * 0.9, COLORS["lift_clear"])
     img = blend(img, edge_a, COLORS["snow_edge"])
     img = blend(img, np.maximum(glade_a * 0.85, 0), COLORS["snow"])
@@ -313,7 +382,7 @@ def main():
     log(f"surface.png {W} x {H} px")
 
     # Floor-only texture for the 3D page (snow and stripes are drawn sharp by the shader).
-    floor = base * (1 - tmix) + dark * tmix
+    floor = blend(base * (1 - tmix) + dark * tmix, open_soft * 0.8, COLORS["snow_edge"])
     Image.fromarray(np.clip(floor, 0, 255).astype(np.uint8)).resize((W // 2, H // 2), Image.BILINEAR) \
         .save(OUT / "floor.png", optimize=True)
 
@@ -376,26 +445,45 @@ def main():
     ci = np.clip(((tx - x0) / s).astype(int), 0, W - 1)
     ri = np.clip(((y1 - ty) / s).astype(int), 0, H - 1)
     # keep clear of trail edges (with a little margin) and lift corridors
-    clear = ndimage.maximum_filter(np.maximum(np.maximum(edge_a, lift_a), built_a), size=3)
+    lane_img = Image.new("L", (W, H), 0)
+    lnd = ImageDraw.Draw(lane_img)
+    for t in T:
+        if t["p"].get("gladed") and not t["poly"] and len(t["xy"]) > 1:
+            lnd.line(px(t["xy"]), fill=255, width=1)
+    glade_lane = ndimage.distance_transform_edt(np.asarray(lane_img) == 0) * s
+    # Trunks stay TREE_CLEAR_M from trail snow and out of lift corridors.
+    snow_d = ndimage.distance_transform_edt(trail_a < 0.5) * s
+    clear = np.maximum(ndimage.maximum_filter(np.maximum(lift_a, built_a), size=3), (snow_d < TREE_CLEAR_M).astype(np.float32))
     ok = mask_at(tx, ty) & (clear[ri, ci] < 0.15) & (trail_a[ri, ci] < 0.05)
     # thin out near the crop edge so the board edge doesn't look like a wall of trees
     edge_dist = ndimage.distance_transform_edt(m) * mres
     ed_at = ndimage.map_coordinates(edge_dist, [(y1 - ty) / mres, (tx - x0) / mres], order=0)
     ok &= ed_at > 6
     in_glade = glade_a[ri, ci] > 0.5
+    # Glades keep a clear lane down the middle so the dashes and the name stay readable.
+    ok &= glade_lane[ri, ci] >= GLADE_LANE_M
     ok &= ~in_glade | (rng.random(tx.size) < GLADE_TREE_KEEP)
+    # No trees on large open ground that the imagery shows away from the runs.
+    ok &= ~open_ground[ri, ci]
     # No random clearings: the forest should read as continuous cover off-trail. Variety comes
     # from size, shade and jitter instead.
     tx, ty = tx[ok], ty[ok]
     # Fill pass: any off-trail forest pixel still farther than ~1 x spacing from a tree gets one.
     # Catches gaps left by jitter and slivers between trails, lift lines and the board edge.
+    # Along run edges (and so in the narrow strips between runs) trees stand closer together, so
+    # a strip reads as a solid line of forest rather than a few scattered pines.
+    strip_img = Image.new("L", (W, H), 0)
+    sdr = ImageDraw.Draw(strip_img)
+    for a_, b_ in STRIPS:
+        sdr.line(px([a_, b_]), fill=255, width=max(1, int(round(8 / s))))
+    want = np.where(np.asarray(strip_img) > 0, sp * 0.6, sp * 1.05)
     forest = (np.asarray(Image.fromarray((m_tex * 255).astype(np.uint8)).resize((W, H), Image.NEAREST)) > 0)
-    forest &= (clear < 0.15) & (trail_a < 0.05) & (glade_a < 0.5)
-    for _ in range(3):
+    forest &= (clear < 0.15) & (trail_a < 0.05) & (glade_a < 0.5) & ~open_ground & (glade_lane >= GLADE_LANE_M)
+    for _ in range(16):
         have = np.zeros((H, W), bool)
         have[np.clip(((y1 - ty) / s).astype(int), 0, H - 1), np.clip(((tx - x0) / s).astype(int), 0, W - 1)] = True
         dist = ndimage.distance_transform_edt(~have) * s
-        gap = forest & (dist > sp * 1.05)
+        gap = forest & (dist > want)
         lab, n = ndimage.label(gap)
         if n == 0:
             break
@@ -406,7 +494,9 @@ def main():
         ny_ = y1 - (rr + rng.uniform(0.3, 0.7, n)) * s
         keep = mask_at(nx_, ny_) & (ndimage.map_coordinates(edge_dist, [(y1 - ny_) / mres, (nx_ - x0) / mres], order=0) > 6)
         tx, ty = np.concatenate([tx, nx_[keep]]), np.concatenate([ty, ny_[keep]])
-        log(f"tree fill pass: +{int(keep.sum())}")
+        if keep.sum() < 5:
+            break
+    log(f"trees after fill passes: {tx.size}")
     elev = ground(tx, ty)
     # smaller trees near the summit (wind-stunted spruce-fir)
     top = float(heights.max())
@@ -437,11 +527,14 @@ def main():
         if t["poly"]:
             continue
         p = t["p"]
-        xy, _ = resample(t["xy"], 10.0)
+        xy, dd = resample(t["xy"], 10.0)
+        seg = np.hypot(*np.diff(t["xy"], axis=0).T)
+        widths = np.interp(dd, np.concatenate([[0], np.cumsum(seg)]), t["w"])
         trails_out.append({
             "name": p.get("name"), "difficulty": p.get("difficulty"), "gladed": bool(p.get("gladed")),
             "length_m": p.get("length_m"), "vertical_m": p.get("vertical_m"),
             "width_m": GLADE_WIDTH_M if p.get("gladed") else TRAIL_WIDTH_M.get(p.get("difficulty"), 36),
+            "widths": [round(float(w), 1) for w in widths],  # drawn width (m) at each path point
             "path": local(xy),  # top -> bottom as mapped in OSM (usually downhill)
         })
 
@@ -526,12 +619,127 @@ def load_village(path, proj, T, L):
     return out
 
 
+def resample(xy, step):
+    seg = np.hypot(*np.diff(xy, axis=0).T)
+    dist = np.concatenate([[0], np.cumsum(seg)])
+    if dist[-1] == 0:
+        return xy, dist
+    n = max(2, int(dist[-1] // step) + 1)
+    d = np.linspace(0, dist[-1], n)
+    return np.column_stack([np.interp(d, dist, xy[:, 0]), np.interp(d, dist, xy[:, 1])]), d
+
+
+def densify(xy, step):
+    """Split each segment into pieces no longer than step, keeping the original vertices."""
+    out = [xy[:1]]
+    for a, b in zip(xy[:-1], xy[1:]):
+        n = max(1, int(np.ceil(np.hypot(*(b - a)) / step)))
+        out.append(a + (b - a) * (np.arange(1, n + 1) / n)[:, None])
+    return np.vstack(out)
+
+
+STRIPS = []  # (point on run, point on neighbour) wherever trail_widths left a tree strip
+
+
+def trail_widths(T, forest_at):
+    """Set t["w"]: drawn width (m) at each vertex of each run.
+
+    Default widths come from TRAIL_WIDTH_M / GLADE_WIDTH_M. Where another run's centreline is
+    closer than both half-widths plus a tree strip, and the imagery shows forest between the two
+    (so it is two runs side by side, not a junction or a merge), the run is narrowed so a strip of
+    about TREE_STRIP_M stays between them. The minor run of the pair (a glade, else the shorter
+    run) gives up its width first, so the main run stays wide.
+    """
+    lines = [t for t in T if not t["poly"] and len(t["xy"]) > 1]
+    for t in T:
+        t["w"] = None
+    allp = np.vstack([t["xy"] for t in lines])
+    owner = np.concatenate([np.full(len(t["xy"]), i) for i, t in enumerate(lines)])
+    kd = cKDTree(allp)
+    narrowed = {}
+    full = [GLADE_WIDTH_M if t["p"].get("gladed") else TRAIL_WIDTH_M.get(t["p"].get("difficulty"), 36) for t in lines]
+    least = [MIN_GLADE_W_M if t["p"].get("gladed") else MIN_TRAIL_W_M for t in lines]
+    rank = [(not t["p"].get("gladed"), t["p"].get("length_m") or 0.0) for t in lines]
+
+    def forest_between(a, b):
+        mids = a + (b - a) * np.array([[0.4], [0.5], [0.6]])
+        return forest_at(mids[:, 0], mids[:, 1]).mean() >= FOREST_MIN
+
+    # Pass 1: where two runs are too close for any strip but the imagery has forest between them,
+    # nudge the minor one sideways (OSM centrelines are only good to ~10 m anyway).
+    for i, t in enumerate(lines):
+        xy = t["xy"]
+        disp = np.zeros_like(xy)
+        for j, nb in enumerate(kd.query_ball_point(xy, 40.0)):
+            nb = [k for k in nb if owner[k] != i]
+            if not nb:
+                continue
+            dd = np.hypot(*(allp[nb] - xy[j]).T)
+            k = int(np.argmin(dd))
+            D, o = float(dd[k]), int(owner[nb[k]])
+            need = MIN_STRIP_M + (least[i] + least[o]) / 2
+            if D < 10 or D >= need or rank[i] >= rank[o] or not forest_between(xy[j], allp[nb[k]]):
+                continue
+            disp[j] = (xy[j] - allp[nb[k]]) / D * min(MAX_SHIFT_M, need - D)
+        if not disp.any():
+            continue
+        # Smooth, and keep the ends (junctions, lift stations) where they are.
+        disp = ndimage.gaussian_filter1d(disp, 3, axis=0, mode="nearest")
+        cum = np.concatenate([[0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+        disp *= np.clip(np.minimum(cum, cum[-1] - cum) / 40.0, 0, 1)[:, None]
+        t["xy"] = xy + disp
+        log(f"nudged {t['p'].get('name')} up to {np.hypot(*disp.T).max():.1f} m to fit a tree strip")
+    allp = np.vstack([t["xy"] for t in lines])
+    kd = cKDTree(allp)
+    for i, t in enumerate(lines):
+        p = t["p"]
+        w0 = full[i]
+        xy = t["xy"]
+        w = np.full(len(xy), float(w0))
+        reach = w0 + TREE_STRIP_M
+        for j, nb in enumerate(kd.query_ball_point(xy, reach)):
+            nb = [k for k in nb if owner[k] != i]
+            if not nb:
+                continue
+            dd = np.hypot(*(allp[nb] - xy[j]).T)
+            k = int(np.argmin(dd))
+            D = float(dd[k])
+            if D < 10:  # touching: a junction or the same run mapped twice
+                continue
+            if not forest_between(xy[j], allp[nb[k]]):
+                continue  # open snow between them: they really merge here
+            o = int(owner[nb[k]])
+            if D >= (w0 + full[o]) / 2 + TREE_STRIP_M:
+                continue  # already a full strip between them
+            # Room for both half-widths once the strip is taken out.
+            room = D - min(TREE_STRIP_M, max(MIN_STRIP_M, D - (least[i] + least[o]) / 2))
+            if room < (least[i] + least[o]) / 2:
+                continue  # too close to fit a strip: leave them joined
+            major_full, minor_least = (w0, least[o]) if rank[i] >= rank[o] else (full[o], least[i])
+            major_half = min(major_full / 2, room - minor_least / 2)
+            mine = major_half if rank[i] >= rank[o] else room - major_half
+            w[j] = min(w0, max(least[i], 2 * mine))
+            STRIPS.append((xy[j].copy(), allp[nb[k]].copy()))
+            name = lines[o]["p"].get("name")
+            narrowed.setdefault((p.get("name"), name), []).append(D)
+        # Ease in and out of narrow stretches instead of stepping.
+        w = ndimage.minimum_filter1d(w, 7, mode="nearest")
+        t["w"] = ndimage.gaussian_filter1d(w, 2.5, mode="nearest")
+    for (a, b), ds in sorted(narrowed.items(), key=lambda kv: -len(kv[1]))[:12]:
+        log(f"tree strip: {a} | {b}: {len(ds) * 5} m of run, centrelines {min(ds):.0f}-{max(ds):.0f} m apart")
+    log(f"tree strips: {sum(len(v) for v in narrowed.values()) * 5 / 1000:.1f} km of run edges narrowed")
+
+
 def _seg_min(field, lines, x0, y1, s, offset=0.0, reach=34.0):
-    """field = min(field, distance to the polylines - offset), in metres. Exact, per pixel centre."""
+    """field = min(field, distance to the polylines - offset), in metres. Exact, per pixel centre.
+
+    offset is a number, or (one polyline only) an array with one value per vertex, interpolated
+    along each segment."""
     Hh, Ww = field.shape
     for xy in lines:
         xy = np.asarray(xy, float)
-        for (ax, ay), (bx, by) in zip(xy[:-1], xy[1:]):
+        offs = np.broadcast_to(np.asarray(offset, float), (len(xy),))
+        for k, ((ax, ay), (bx, by)) in enumerate(zip(xy[:-1], xy[1:])):
             c0 = max(int((min(ax, bx) - reach - x0) / s), 0)
             c1 = min(int((max(ax, bx) + reach - x0) / s) + 1, Ww)
             r0 = max(int((y1 - max(ay, by) - reach) / s), 0)
@@ -544,7 +752,7 @@ def _seg_min(field, lines, x0, y1, s, offset=0.0, reach=34.0):
             dx, dy = bx - ax, by - ay
             L2 = dx * dx + dy * dy
             t = np.clip(((PX - ax) * dx + (PY - ay) * dy) / L2, 0, 1) if L2 > 0 else 0.0
-            d = np.hypot(PX - (ax + t * dx), PY - (ay + t * dy)) - offset
+            d = np.hypot(PX - (ax + t * dx), PY - (ay + t * dy)) - (offs[k] + (offs[k + 1] - offs[k]) * t)
             sub = field[r0:r1, c0:c1]
             np.minimum(sub, d, out=sub)
 
@@ -578,8 +786,7 @@ def write_distance_fields(T, L, x0, y1, width_m, height_m, s):
             continue
         if len(t["xy"]) < 2:
             continue
-        w = GLADE_WIDTH_M if gl else TRAIL_WIDTH_M.get(p.get("difficulty"), 36)
-        _seg_min(glade if gl else snow, [t["xy"]], x0, y1, s, offset=w / 2)
+        _seg_min(glade if gl else snow, [t["xy"]], x0, y1, s, offset=t["w"] / 2)
         d = p.get("difficulty") if p.get("difficulty") in stripe else "unknown"
         if gl:  # dashed stripe: distance to the dashes
             # Glades get dashes; expert glades get diamonds (two offset stripes would outline each
