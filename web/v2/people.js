@@ -157,6 +157,21 @@ function chairGeo(seats) {
   g.userData.seatX = (i) => (i - (seats - 1) / 2) * 0.68;
   return g;
 }
+// Orange-tinted bubble cover for Sunburst Six and Evergreen Summit Express: a front half-dome
+// hinged at the top of the chair's back. Built around its hinge (y = 0), real metres.
+const BUBBLE_HINGE = new THREE.Vector3(0, -1.0, -0.25); // chair-local, from the grip
+function bubbleGeo(seats) {
+  const w = seats * 0.68;
+  const g = new THREE.SphereGeometry(1, 14, 6, 0, Math.PI, 0, Math.PI / 2 + 0.35);
+  g.scale(w / 2 + 0.12, 1.15, 1.0).translate(0, -1.15, 0);
+  g.deleteAttribute('uv');
+  return g.toNonIndexed();
+}
+const BUBBLE_MAT = new THREE.MeshLambertMaterial({ color: '#ff8a1f', transparent: true, opacity: 0.5,
+  side: THREE.DoubleSide, depthWrite: false, flatShading: true });
+const BUBBLE_LIFTS = /sunburst|evergreen/i;
+const BUBBLE_OPEN = -2.5; // radians: swung up and back over the riders' heads
+
 function tbarGeo() {
   // Grip at y = 0, a spring-box rod down to the T. Rod drawn to 1 m and stretched per frame.
   const p = [
@@ -369,6 +384,16 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
   const peopleGroup = new THREE.Group();
   peopleGroup.add(skiers.mesh, boarders.mesh, blobs);
   group.add(peopleGroup, sitSki.mesh, sitBoard.mesh, tbars.mesh, ts.mesh);
+  const bubblesBySeats = new Map();
+  const bubbleCrowd = (seats) => {
+    if (!bubblesBySeats.has(seats)) {
+      const c = new Crowd(bubbleGeo(seats), 600, BUBBLE_MAT);
+      c.mesh.renderOrder = 2; // after the riders, so they show through the tint
+      bubblesBySeats.set(seats, c);
+      group.add(c.mesh);
+    }
+    return bubblesBySeats.get(seats);
+  };
   const chairCrowd = (seats) => {
     if (!chairsBySeats.has(seats)) {
       const c = new Crowd(chairGeo(seats), 1500, PLAIN_MAT);
@@ -548,7 +573,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
     let x = c.x + nx * lat, z = c.z + nz * lat;
     // Smooth any jump (switching trails, catching up to the history) over about a second.
     if (p.last) {
-      const jx = p.last.x - x, jz = p.last.z - z;
+      const jx = p.last.x - (x + p.off.x), jz = p.last.z - (z + p.off.y); // jump not already covered by the offset
       if (jx * jx + jz * jz > 9) p.off.set(p.off.x + jx, p.off.y + jz);
     }
     const decay = Math.exp(-dt * 2.5);
@@ -566,14 +591,58 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
     const leanT = THREE.MathUtils.clamp(Math.atan(accel / 9.8) * 0.6 * moving * (1 - rest), -0.45, 0.45);
     p.lean += (leanT - p.lean) * Math.min(1, dt * 6);
     if (!showFig) return;
+    const vis = !(p.gap && u.state === 'fadeout') ? u.vis
+      : pc === u.pc ? THREE.MathUtils.clamp((pc.len - s - 1) / 4, 0, 1) : 1;
+    p.x = x; p.z = z; p.sc = S * p.size * vis * boost;
+    if (p.sc > 0.01) drawList.push(p);
+  }
+  // Keep people from passing through each other: anyone closer than their two "personal
+  // space" radii is nudged apart. The nudge goes into the smoothing offset, so it eases
+  // in and out instead of jerking, and repeats each frame while they're still close.
+  const drawList = [];
+  const sepGrid = new Map();
+  function separate(dt) {
+    const CELL = 10;
+    sepGrid.clear();
+    for (const p of drawList) {
+      p.r = 0.95 * p.sc; // ~1.9 m for an adult at 2x: skis, poles and elbows clear
+      const k = Math.floor(p.x / CELL) * 73856093 ^ Math.floor(p.z / CELL) * 19349663;
+      let b = sepGrid.get(k);
+      if (!b) sepGrid.set(k, (b = []));
+      b.push(p);
+    }
+    for (let iter = 0; iter < 2; iter++) {
+      for (const p of drawList) {
+        const cx = Math.floor(p.x / CELL), cz = Math.floor(p.z / CELL);
+        for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) {
+          const cell = sepGrid.get((cx + a) * 73856093 ^ (cz + b) * 19349663);
+          if (!cell) continue;
+          for (const o of cell) {
+            if (o === p) continue;
+            let dx = p.x - o.x, dz = p.z - o.z;
+            const min = p.r + o.r, d2 = dx * dx + dz * dz;
+            if (d2 >= min * min) continue;
+            let d = Math.sqrt(d2);
+            if (d < 1e-3) { dx = Math.sin(p.phase); dz = Math.cos(p.phase); d = 1; } // exactly stacked
+            const push = (min - d) / 2;
+            dx /= d; dz /= d;
+            p.x += dx * push; p.z += dz * push;
+            o.x -= dx * push; o.z -= dz * push;
+            p.off.x += dx * push; p.off.y += dz * push;
+            o.off.x -= dx * push; o.off.y -= dz * push;
+          }
+        }
+      }
+    }
+    for (const p of drawList) p.last = { x: p.x, z: p.z };
+  }
+  function emitPerson(p) {
+    const x = p.x, z = p.z, sc = p.sc;
     const y = groundY(x, z);
     // Pitch: most of the (stretched) slope, so skis sit on the snow; skiers stand roughly square to it.
     const ahead = 3;
     const ys = groundY(x + Math.sin(p.yaw) * ahead, z + Math.cos(p.yaw) * ahead);
     const pitch = Math.atan2(y - ys, ahead) * 0.85;
-    const vis = !(p.gap && u.state === 'fadeout') ? u.vis
-      : pc === u.pc ? THREE.MathUtils.clamp((pc.len - s - 1) / 4, 0, 1) : 1;
-    const sc = S * p.size * vis * boost;
     const sideLean = p.board ? p.lean * 1.2 : p.lean;
     e.set(pitch, p.yaw, sideLean); // roll toward the inside of the turn
     m4.compose(pos.set(x, y + 0.05, z), q.setFromEuler(e), scl.set(sc, sc, sc));
@@ -618,6 +687,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
       const fast = /express|six|quantum/i.test(L.name || '');
       const seats = Number(L.seats) || 4;
       const line = { kind, L, loop, cum, len: cum[cum.length - 1], upLen, seats,
+        bubble: kind === 'chair_lift' && BUBBLE_LIFTS.test(L.name || ''),
         speed: kind === 't-bar' ? 2.4 : fast ? 5 : 2.3, gap: kind === 't-bar' ? TBAR_GAP : CHAIR_GAP, cars: [] };
       lines.push(line);
     }
@@ -637,6 +707,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
   }
   function loadCar(ln, car, goingDown) {
     car.riders = [];
+    car.keepOpen = rnd() < 0.15;
     if (ln.kind === 'magic_carpet') {
       if (rnd() < 0.8) car.riders.push({ look: newLook(rnd() < 0.7), board: false, kid: true });
       car.riders.forEach((r) => { r.size = r.look.kid ? R(0.55, 0.7) : 1; r.dx = R(-0.4, 0.4); });
@@ -644,7 +715,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
     }
     const seats = ln.kind === 't-bar' ? 2 : ln.seats;
     let n = 0;
-    if (goingDown) n = rnd() < 0.04 ? 1 : 0;
+    if (goingDown) n = 0; // everyone skis down; chairs come back empty
     else if (rnd() > 0.22) n = 1 + Math.floor(rnd() ** 1.4 * seats);
     n = Math.min(n, seats);
     // A party sits together, sometimes leaving a gap seat.
@@ -668,13 +739,16 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
     return out;
   }
   const lp = { p: new THREE.Vector3(), d: new THREE.Vector3() };
+  const mBub = new THREE.Matrix4(), mRot = new THREE.Matrix4();
   function stepLifts(dt, showRiders) {
     if (world.lifts !== liftsRef) buildLines();
     for (const c of chairsBySeats.values()) c.begin();
+    for (const c of bubblesBySeats.values()) c.begin();
     sitSki.begin(); sitBoard.begin(); tbars.begin(); ts.begin();
     for (const ln of lines) {
       if (ln.kind === 'magic_carpet') { stepCarpet(ln, dt, showRiders); continue; }
       const crowd = ln.kind === 'chair_lift' ? chairCrowd(ln.seats) : null;
+      const bubbles = ln.bubble ? bubbleCrowd(ln.seats) : null;
       for (const car of ln.cars) {
         const before = car.u;
         car.u = (car.u + ln.speed * dt) % ln.len;
@@ -691,6 +765,17 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
           q.setFromAxisAngle(UPV, yaw);
           m4.compose(pos.set(lp.p.x, gripY, lp.p.z), q, scl.set(S, S, S));
           crowd.push(m4);
+          if (bubbles) {
+            // Riders pull the bubble down once clear of the bottom station and lift it again
+            // before the top; a few parties leave it up. Empty chairs ride with it open.
+            const onUp = car.u < ln.upLen;
+            const closed = onUp && car.riders.length && !car.keepOpen && car.u > 30 && car.u < ln.upLen - 35;
+            const goal = closed ? 0 : BUBBLE_OPEN;
+            if (car.bAng == null) car.bAng = goal;
+            car.bAng += THREE.MathUtils.clamp(goal - car.bAng, -1.4 * dt, 1.4 * dt);
+            mBub.makeTranslation(BUBBLE_HINGE.x, BUBBLE_HINGE.y, BUBBLE_HINGE.z).multiply(mRot.makeRotationX(car.bAng));
+            bubbles.push(mBub.premultiply(m4));
+          }
           if (!showRiders) continue;
           for (const r of car.riders) {
             const sx = (r.seat - (ln.seats - 1) / 2) * 0.68 * S;
@@ -726,6 +811,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
       }
     }
     for (const c of chairsBySeats.values()) c.end();
+    for (const c of bubblesBySeats.values()) c.end();
     sitSki.end(); sitBoard.end(); tbars.end(); ts.end();
   }
   function stepCarpet(ln, dt, showRiders) {
@@ -762,10 +848,15 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
     boost = THREE.MathUtils.clamp(MIN_PX / (1.75 * S * pxPerM), 1, MAX_BOOST);
     skiers.begin(); boarders.begin();
     nBlob = 0;
+    drawList.length = 0;
     for (const u of units) {
       stepUnit(u, dt);
       if (u.state === 'away') continue;
       for (const p of u.members) drawPerson(u, p, dt, show);
+    }
+    if (show) {
+      separate(dt);
+      for (const p of drawList) emitPerson(p);
     }
     stepLifts(dt, show);
     skiers.end(); boarders.end();
@@ -776,6 +867,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
 
   return {
     group, update, units, pieces,
+    get lines() { return lines; }, // lift lines and their chairs (for debugging and screenshots)
     get count() { return people.length; },
     setVisible(on) { group.visible = on; },
   };
