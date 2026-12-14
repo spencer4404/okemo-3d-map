@@ -64,6 +64,19 @@ const isInside = (x, z) => {
   const i = Math.round((x - G.x0) / G.cell), j = Math.round((z - G.z0) / G.cell);
   return i >= 0 && j >= 0 && i < G.nx && j < G.ny && INSIDE[j * G.nx + i] === 1;
 };
+// True where the board's surface actually exists: the triangle under (x, z) is part of the mesh
+// (a triangle is drawn only when all three corners are inside the crop).
+function onBoard(x, z) {
+  const fi = (x - G.x0) / G.cell, fj = (z - G.z0) / G.cell;
+  const i = Math.floor(fi), j = Math.floor(fj);
+  if (i < 0 || j < 0 || i >= G.nx - 1 || j >= G.ny - 1) return false;
+  const fx = fi - i, fz = fj - j;
+  const a = j * G.nx + i, b = a + 1, c = a + G.nx, d = c + 1;
+  const tri = (i + j) % 2 === 0 ? (fz > fx ? [a, c, d] : [a, d, b]) : (fx + fz < 1 ? [a, c, b] : [b, c, d]);
+  return INSIDE[tri[0]] === 1 && INSIDE[tri[1]] === 1 && INSIDE[tri[2]] === 1;
+}
+// ...and stays on the board within radius r (checks the centre and four points around it).
+const onBoardWithin = (x, z, r) => onBoard(x, z) && onBoard(x + r, z) && onBoard(x - r, z) && onBoard(x, z + r) && onBoard(x, z - r);
 
 // ---------------------------------------------------------------------------------------
 // Renderer, scene, camera, lights
@@ -135,6 +148,7 @@ terrainGeo.setIndex(tris);
 // stripes and lift clearings from distance fields, so they stay razor sharp at any zoom.
 const SDF = sceneData.sdf;
 const terrainMat = new THREE.MeshLambertMaterial({ map: surfaceTex, flatShading: true });
+const roadMap = { value: null }; // village roads painted into the ground (village.js), set once it exists
 terrainMat.onBeforeCompile = (sh) => {
   Object.assign(sh.uniforms, {
     floorMap: { value: floorTex }, sdfA: { value: sdfA }, sdfB: { value: sdfB }, sdfC: { value: sdfC }, sdfD: { value: sdfD },
@@ -147,9 +161,14 @@ terrainMat.onBeforeCompile = (sh) => {
     cUnknown: { value: new THREE.Color('#828282') },
     cGreen2: { value: new THREE.Color(SDF.colors?.green2 || '#80c426') },
     cBlue2: { value: new THREE.Color(SDF.colors?.blue2 || '#40a0ec') },
+    roadMap, cRoad: { value: new THREE.Color('#8f979f') }, cBank: { value: new THREE.Color('#f3f7fa') },
+    cDash: { value: new THREE.Color('#e9c46a') },
   });
   sh.fragmentShader = sh.fragmentShader.replace('#include <common>', `#include <common>
-    uniform sampler2D floorMap, sdfA, sdfB, sdfC, sdfD;
+    uniform sampler2D floorMap, sdfA, sdfB, sdfC, sdfD, roadMap;
+    uniform vec3 cRoad, cBank, cDash;
+    // road channels are anti-aliased coverage ramps: sharpen them at 0.5, about one pixel wide
+    float ramp(float v) { float w = max(fwidth(v), 0.02) * 0.75; return smoothstep(0.5 - w, 0.5 + w, v); }
     uniform vec2 sdfSize;
     uniform float uRange, uStripe, uDiamond;
     uniform vec3 cSnow, cEdge, cLift, cGreen, cBlue, cBlack, cUnknown, cGreen2, cBlue2;
@@ -180,6 +199,12 @@ terrainMat.onBeforeCompile = (sh) => {
         col = mix(col, cBlack, cover(abs(sc.x - 0.8 * uStripe), 0.4 * uStripe));
         col = mix(col, cBlack, cover(sc.z, uDiamond));                                // expert glades
         diffuseColor.rgb = mix(diffuseColor.rgb, col, near);
+      }
+      {
+        vec3 rd = texture2D(roadMap, vMapUv).rgb;
+        diffuseColor.rgb = mix(diffuseColor.rgb, cBank, ramp(rd.r));
+        diffuseColor.rgb = mix(diffuseColor.rgb, cRoad, ramp(rd.g));
+        diffuseColor.rgb = mix(diffuseColor.rgb, cDash, ramp(rd.b) * ramp(rd.g));
       }
     }
   `);
@@ -306,7 +331,8 @@ function layoutTrees() {
   const up = new THREE.Vector3(0, 1, 0);
   for (let k = 0; k < nTrees; k++) {
     const x = TREES[k * 5], z = TREES[k * 5 + 1];
-    const sc = treeBlocked && treeBlocked(x, z) ? 0 : TREES[k * 5 + 2];
+    // no pines through roofs, and none hanging over the board's edge (crown ~6 m)
+    const sc = (treeBlocked && treeBlocked(x, z)) || !onBoardWithin(x, z, 5) ? 0 : TREES[k * 5 + 2];
     p.set(x, groundY(x, z) - 0.8, z);
     q.setFromAxisAngle(up, TREES[k * 5 + 3]);
     s.set(sc, sc * (0.9 + 0.2 * TREES[k * 5 + 4]), sc);
@@ -937,7 +963,8 @@ mini.addEventListener('click', (e) => {
 // ---------------------------------------------------------------------------------------
 // UI and main loop
 // ---------------------------------------------------------------------------------------
-const village = createVillage({ scene, sceneData, groundY });
+const village = createVillage({ scene, sceneData, groundY, onBoard });
+roadMap.value = village.roadTexture();
 treeBlocked = (x, z) => village.blocked(x, z, 6);
 const signposts = createSignposts({ scene, sceneData, groundY });
 function layoutAll() {

@@ -146,7 +146,7 @@ function clockTowerParts(h) {
   return parts;
 }
 
-export function createVillage({ scene, sceneData, groundY }) {
+export function createVillage({ scene, sceneData, groundY, onBoard = () => true }) {
   const B = sceneData.buildings || [], R = sceneData.roads || [];
   const group = new THREE.Group();
   group.name = 'village';
@@ -192,6 +192,69 @@ export function createVillage({ scene, sceneData, groundY }) {
       }
     }
   }
+  // Keep buildings off the trail snow (runs are drawn wider than life) and off the roads:
+  // first stop growing, then slide the building sideways away from the trail, up to MAX_SHIFT.
+  {
+    const MAX_SHIFT = 24, MARGIN = 3;
+    const corr = []; // [x, z, half width, isTrail]
+    for (const t of sceneData.trails || []) {
+      t.path.forEach(([x, z], i) => corr.push([x, z, ((t.widths && t.widths[i]) || t.width_m || 36) / 2, true]));
+    }
+    for (const rd of R) for (const [x, z] of rd.path) corr.push([x, z, ((rd.width_m || 6) * ROAD_SCALE) / 2, false]);
+    const CC = 50, cg = new Map();
+    for (const c of corr) {
+      const k = Math.floor(c[0] / CC) + ',' + Math.floor(c[1] / CC);
+      if (!cg.has(k)) cg.set(k, []);
+      cg.get(k).push(c);
+    }
+    const hits = (a, g, trailsOnly) => {
+      const out = [];
+      const c = Math.cos(a.rect.ang), s = Math.sin(a.rect.ang);
+      const hl = (a.rect.len * g) / 2, hw = Math.max(a.rect.wid * g, 4) / 2, reach = a.r * g + 40;
+      for (let gx = Math.floor((a.rect.cx - reach) / CC); gx <= Math.floor((a.rect.cx + reach) / CC); gx++) {
+        for (let gz = Math.floor((a.rect.cz - reach) / CC); gz <= Math.floor((a.rect.cz + reach) / CC); gz++) {
+          for (const p of cg.get(gx + ',' + gz) || []) {
+            if (trailsOnly && !p[3]) continue;
+            const dx = p[0] - a.rect.cx, dz = p[1] - a.rect.cz;
+            const u = Math.abs(dx * c + dz * s) - hl, v = Math.abs(-dx * s + dz * c) - hw;
+            const d = Math.hypot(Math.max(u, 0), Math.max(v, 0));
+            if (d < p[2] + MARGIN) out.push({ p, need: p[2] + MARGIN - d });
+          }
+        }
+      }
+      return out;
+    };
+    const move = (a, dx, dz) => {
+      a.cx += dx; a.cz += dz; a.rect.cx += dx; a.rect.cz += dz;
+      a.fp = a.fp.map(([x, z]) => [x + dx, z + dz]);
+    };
+    for (const a of recs) {
+      if (a.skip) continue;
+      while (a.grow > 1 && hits(a, a.grow).length) a.grow = Math.max(1, a.grow - 0.1);
+      let moved = 0;
+      for (let it = 0; it < 8; it++) {
+        const h = hits(a, a.grow, true);
+        if (!h.length) break;
+        let px = 0, pz = 0;
+        for (const { p, need } of h) {
+          const dx = a.rect.cx - p[0], dz = a.rect.cz - p[1], l = Math.hypot(dx, dz) || 1;
+          px += (dx / l) * need; pz += (dz / l) * need;
+        }
+        const l = Math.hypot(px, pz) || 1, step = Math.min(6, Math.max(...h.map((q) => q.need)));
+        if (moved + step > MAX_SHIFT) break;
+        move(a, (px / l) * step, (pz / l) * step);
+        moved += step;
+      }
+    }
+  }
+  // Nothing may hang over the board's edge.
+  for (const a of recs) {
+    const c = Math.cos(a.rect.ang), s = Math.sin(a.rect.ang), g = a.grow;
+    const hl = (a.rect.len * g) / 2 + 2, hw = Math.max(a.rect.wid * g, 4) / 2 + 2;
+    for (const [u, v] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
+      if (!onBoard(a.rect.cx + u * hl * c - v * hw * s, a.rect.cz + u * hl * s + v * hw * c)) a.skip = true;
+    }
+  }
   const shown = recs.filter((a) => !a.skip);
 
   // Is (x, z) under a (grown) building or within `margin` of one? Used to keep pines off roofs.
@@ -221,12 +284,9 @@ export function createVillage({ scene, sceneData, groundY }) {
   const panes = [];
 
   const bMat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
-  const roadMat = new THREE.MeshLambertMaterial({ color: '#8f979f', polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3 });
-  const bankMat = new THREE.MeshLambertMaterial({ color: '#f3f7fa', polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
-  const lineMat = new THREE.MeshBasicMaterial({ color: '#e9c46a', polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
   let windows = null;
 
-  // Roads, resampled once (4 m) so the ribbons hug the low-poly facets.
+  // Roads, resampled once (4 m), for the cars to follow.
   const roads = R.map((rd) => {
     const pts = [];
     for (let i = 0; i < rd.path.length - 1; i++) {
@@ -240,35 +300,6 @@ export function createVillage({ scene, sceneData, groundY }) {
     return { ...rd, pts, cum, len, w: (rd.width_m || 6) * ROAD_SCALE };
   });
 
-  function ribbon(pts, w, lift) {
-    const pos = [], idx = [];
-    for (let i = 0; i < pts.length; i++) {
-      const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
-      let dx = b[0] - a[0], dz = b[1] - a[1];
-      const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
-      const nx = -dz * w / 2, nz = dx * w / 2;
-      const [x, z] = pts[i];
-      // ride on the highest of centre and edges, so cross-slopes don't swallow the road
-      const y = Math.max(groundY(x, z), groundY(x + nx, z + nz), groundY(x - nx, z - nz)) + lift;
-      pos.push(x + nx, y, z + nz, x - nx, y, z - nz);
-      if (i) { const k = i * 2; idx.push(k - 2, k, k - 1, k - 1, k, k + 1); }
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    g.setIndex(idx);
-    g.computeVertexNormals();
-    return g;
-  }
-  // Dashed centre line on the bigger roads.
-  function dashes(rd, lift) {
-    const geos = [];
-    for (let d = 3; d < rd.len - 3; d += 9 * ROAD_SCALE) {
-      const a = along(rd, d), b = along(rd, Math.min(rd.len, d + 4 * ROAD_SCALE));
-      const seg = [[a.x, a.z], [b.x, b.z]];
-      geos.push(ribbon(seg, 0.35 * ROAD_SCALE, lift));
-    }
-    return geos;
-  }
   function along(rd, d) {
     let i = 1;
     while (i < rd.cum.length - 1 && rd.cum[i] < d) i++;
@@ -316,7 +347,7 @@ export function createVillage({ scene, sceneData, groundY }) {
       const dir = back ? -1 : 1;
       const keep = c.rd.w * 0.22 * dir;
       const x = a.x + (-a.dz / l) * keep, z = a.z + (a.dx / l) * keep;
-      pv.set(x, groundY(x, z) + 0.6, z);
+      pv.set(x, groundY(x, z) + 0.1, z);
       q.setFromAxisAngle(UP, Math.atan2(-a.dz * dir, a.dx * dir));
       cars.setMatrixAt(k, m4.compose(pv, q, sv));
     }
@@ -385,19 +416,6 @@ export function createVillage({ scene, sceneData, groundY }) {
     const lit = new THREE.Color('#ffd27a'), dark = new THREE.Color('#34495e'), door = new THREE.Color('#4a2c1a');
     panes.forEach((p, k) => { windows.setMatrixAt(k, p.m); windows.setColorAt(k, p.kind === 'door' ? door : p.lit ? lit : dark); });
     group.add(windows);
-    // roads: a white plowed bank, the grey road, and centre dashes on the main roads
-    const bank = [], road = [], line = [];
-    for (const rd of roads) {
-      bank.push(ribbon(rd.pts, rd.w + 3.5 * ROAD_SCALE, 0.35));
-      road.push(ribbon(rd.pts, rd.w, 0.55));
-      if (/primary|trunk|secondary|tertiary/.test(rd.class)) line.push(...dashes(rd, 0.7));
-    }
-    for (const [geos, mat] of [[bank, bankMat], [road, roadMat], [line, lineMat]]) {
-      if (!geos.length) continue;
-      const mesh = new THREE.Mesh(mergeGeometries(geos), mat);
-      mesh.receiveShadow = true;
-      group.add(mesh);
-    }
     update(performance.now() / 1000);
   }
 
@@ -427,7 +445,40 @@ export function createVillage({ scene, sceneData, groundY }) {
     }
   }
 
-  return { group, layout, update, recs, roads, blocked };
+  // Roads are painted into the ground (main.js's terrain shader samples this texture), so they
+  // follow every facet exactly: no floating, sinking or flicker, and they end at the board's edge.
+  // Channels: R = plowed snow bank, G = road surface, B = centre dashes. Edges are anti-aliased
+  // ramps the shader sharpens at 0.5, so they stay crisp up close at ROAD_TEX_M per texel.
+  const ROAD_TEX_M = 2;
+  function roadTexture() {
+    const G = sceneData.grid;
+    const wm = (G.nx - 1) * G.cell, hm = (G.ny - 1) * G.cell;
+    const cv = document.createElement('canvas');
+    cv.width = Math.ceil(wm / ROAD_TEX_M); cv.height = Math.ceil(hm / ROAD_TEX_M);
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.globalCompositeOperation = 'lighter'; // channels add up independently
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    const sx = cv.width / wm, sz = cv.height / hm;
+    const path = (pts) => { ctx.beginPath(); pts.forEach(([x, z], i) => ctx[i ? 'lineTo' : 'moveTo']((x - G.x0) * sx, (z - G.z0) * sz)); };
+    for (const [colour, widen] of [['#ff0000', 3.5 * ROAD_SCALE], ['#00ff00', 0]]) {
+      ctx.strokeStyle = colour;
+      for (const rd of roads) { ctx.lineWidth = (rd.w + widen) * sx; path(rd.path); ctx.stroke(); }
+    }
+    // The 'lighter' mode adds overlapping strokes up to full, which is what we want for coverage.
+    ctx.strokeStyle = '#0000ff'; ctx.lineCap = 'butt';
+    ctx.setLineDash([4 * ROAD_SCALE * sx, 5 * ROAD_SCALE * sx]);
+    for (const rd of roads) {
+      if (!/primary|trunk|secondary|tertiary/.test(rd.class)) continue;
+      ctx.lineWidth = 0.9 * ROAD_SCALE * sx; path(rd.path); ctx.stroke();
+    }
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.NoColorSpace;
+    tex.anisotropy = 4;
+    return tex;
+  }
+
+  return { group, layout, update, recs, roads, blocked, roadTexture };
 }
 
 // Names for the base areas, from Overture's places: one label per village, at its main lodge.
