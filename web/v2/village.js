@@ -146,7 +146,7 @@ function clockTowerParts(h) {
   return parts;
 }
 
-export function createVillage({ scene, sceneData, groundY, onBoard = () => true }) {
+export function createVillage({ scene, sceneData, groundY, onBoard = () => true, movingShadows = true }) {
   const B = sceneData.buildings || [], R = sceneData.roads || [];
   const group = new THREE.Group();
   group.name = 'village';
@@ -319,7 +319,7 @@ export function createVillage({ scene, sceneData, groundY, onBoard = () => true 
   const carRoads = roads.filter((r) => r.len > 120 && r.class !== 'service').sort((a, b) => b.len - a.len);
   const cars = new THREE.InstancedMesh(carGeo, new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }),
     carRoads.length ? CAR_COUNT : 0);
-  cars.castShadow = true;
+  cars.castShadow = movingShadows; // off on phones, where shadows are drawn once (static)
   cars.frustumCulled = false; // they move, so a bounding sphere from the first frame would go stale
   const carState = [];
   {

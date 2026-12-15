@@ -14,6 +14,7 @@ import { PROP_SCALE } from './scale.js';
 
 const S = PROP_SCALE;
 const UNITS = 1400;           // independent skiers or groups (groups add ~1.4 followers each): ~1,800 people
+                              // (phones pass fewer; see quality.js)
 const GROUP_P = 0.22;         // share of units that are a group
 const BOARD_P = 0.3;          // share of riders on snowboards
 const HIDE_DIST = 5200;       // beyond this camera distance (m) people are hidden
@@ -352,7 +353,7 @@ function linkPieces(pieces, lifts) {
 }
 
 // ---------------------------------------------------------------------------------------
-export function createPeople({ scene, sceneData, world, groundY, surfaceH, camera, controls }) {
+export function createPeople({ scene, sceneData, world, groundY, surfaceH, camera, controls, units: nUnits = UNITS }) {
   const seedParam = new URLSearchParams(location.search).get('seed');
   if (seedParam != null) rnd = mulberry32(Number(seedParam) || 1);
 
@@ -459,7 +460,7 @@ export function createPeople({ scene, sceneData, world, groundY, surfaceH, camer
     units.push(u);
     return u;
   }
-  for (let i = 0; i < UNITS; i++) newUnit();
+  for (let i = 0; i < nUnits; i++) newUnit();
   // Stagger so not everyone rests or reaches a bottom at once.
   for (const u of units) u.timer = R(0, 40);
 

@@ -9,6 +9,7 @@ import { createVillage, villageLabels } from './village.js';
 import { PROP_SCALE } from './scale.js';
 import { createSignposts } from './signposts.js';
 import { createPeople } from './people.js';
+import { QUALITY, adaptiveDpr } from './quality.js';
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $('status').textContent = msg || ''; };
@@ -82,11 +83,16 @@ const onBoardWithin = (x, z, r) => onBoard(x, z) && onBoard(x + r, z) && onBoard
 // Renderer, scene, camera, lights
 // ---------------------------------------------------------------------------------------
 const canvas = $('scene');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+// Phones skip preserveDrawingBuffer (it costs a full-screen copy per frame on tiled GPUs).
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: !QUALITY.low,
+  powerPreference: 'high-performance' });
+let dprNow = Math.min(window.devicePixelRatio, QUALITY.maxDpr);
+renderer.setPixelRatio(dprNow);
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+// On phones the shadow map is drawn only when the board changes (the sun is fixed); see layoutAll.
+renderer.shadowMap.autoUpdate = !QUALITY.staticShadows;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
@@ -99,7 +105,7 @@ scene.add(new THREE.HemisphereLight('#dff0ff', '#7d8c74', 1.25));
 const sun = new THREE.DirectionalLight('#fff4e0', 2.4);
 sun.position.set(-2600, 3200, 1800); // low afternoon sun from the south-west-ish, long shadows
 sun.castShadow = true;
-sun.shadow.mapSize.set(4096, 4096);
+sun.shadow.mapSize.set(QUALITY.shadowSize, QUALITY.shadowSize);
 Object.assign(sun.shadow.camera, { left: -3400, right: 3400, top: 3400, bottom: -3400, near: 100, far: 9000 });
 sun.shadow.camera.updateProjectionMatrix();
 sun.shadow.bias = -0.0004;
@@ -314,14 +320,52 @@ function pineGeometry() {
   geo.computeVertexNormals();
   return geo;
 }
+function pineGeometryLow() {
+  // The far-away pine: same silhouette and snowy tip, ~1/4 of the triangles (no trunk, open cones).
+  const parts = [
+    colored(new THREE.ConeGeometry(6.2, 13, 6, 1, true).translate(0, 9.5, 0), '#1f5a3e'),
+    colored(new THREE.ConeGeometry(4.2, 8, 6, 1, true).translate(0, 15.5, 0), '#2d7a55'),
+    colored(new THREE.ConeGeometry(1.3, 2.2, 6, 1, true).translate(0, 20.3, 0), '#f2f7f7'),
+  ].map((g) => { g.deleteAttribute('uv'); g.deleteAttribute('normal'); return g; });
+  const geo = mergeGeometries(parts);
+  geo.computeVertexNormals();
+  return geo;
+}
+// Pines are split into a grid of patches so patches off screen are skipped (one mesh would always
+// draw all ~50k). Each patch has a detailed and a simple mesh sharing the same instance data;
+// on phones, patches far from the camera draw the simple one.
 const nTrees = TREES.length / 5;
-const trees = new THREE.InstancedMesh(pineGeometry(),
-  new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true }), nTrees);
-trees.castShadow = true;
-trees.receiveShadow = true;
+const TREE_PATCH = 520; // metres
+const trees = new THREE.Group();
+const treePatches = [];
 {
+  const hiGeo = pineGeometry(), loGeo = QUALITY.low ? pineGeometryLow() : null;
+  const mat = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+  const byPatch = new Map();
+  for (let k = 0; k < nTrees; k++) {
+    const key = `${Math.floor(TREES[k * 5] / TREE_PATCH)},${Math.floor(TREES[k * 5 + 1] / TREE_PATCH)}`;
+    if (!byPatch.has(key)) byPatch.set(key, []);
+    byPatch.get(key).push(k);
+  }
   const tint = new THREE.Color(), dark = new THREE.Color('#c9d8cc'), light = new THREE.Color('#ffffff');
-  for (let k = 0; k < nTrees; k++) trees.setColorAt(k, tint.copy(dark).lerp(light, TREES[k * 5 + 4]));
+  for (const idx of byPatch.values()) {
+    const hi = new THREE.InstancedMesh(hiGeo, mat, idx.length);
+    for (let i = 0; i < idx.length; i++) hi.setColorAt(i, tint.copy(dark).lerp(light, TREES[idx[i] * 5 + 4]));
+    hi.castShadow = true;
+    hi.receiveShadow = true;
+    trees.add(hi);
+    let lo = null;
+    if (loGeo) {
+      lo = new THREE.InstancedMesh(loGeo, mat, idx.length);
+      lo.instanceMatrix = hi.instanceMatrix; // same trees, same colours
+      lo.instanceColor = hi.instanceColor;
+      lo.castShadow = true;
+      lo.receiveShadow = true;
+      lo.visible = false;
+      trees.add(lo);
+    }
+    treePatches.push({ idx, hi, lo, center: new THREE.Vector3() });
+  }
 }
 scene.add(trees);
 
@@ -329,17 +373,34 @@ let treeBlocked = null; // set once the village exists: no pines through roofs (
 function layoutTrees() {
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
-  for (let k = 0; k < nTrees; k++) {
-    const x = TREES[k * 5], z = TREES[k * 5 + 1];
-    // no pines through roofs, and none hanging over the board's edge (crown ~6 m)
-    const sc = (treeBlocked && treeBlocked(x, z)) || !onBoardWithin(x, z, 5) ? 0 : TREES[k * 5 + 2];
-    p.set(x, groundY(x, z) - 0.8, z);
-    q.setFromAxisAngle(up, TREES[k * 5 + 3]);
-    s.set(sc, sc * (0.9 + 0.2 * TREES[k * 5 + 4]), sc);
-    trees.setMatrixAt(k, m.compose(p, q, s));
+  for (const patch of treePatches) {
+    const { idx, hi, lo } = patch;
+    for (let i = 0; i < idx.length; i++) {
+      const k = idx[i];
+      const x = TREES[k * 5], z = TREES[k * 5 + 1];
+      // no pines through roofs, and none hanging over the board's edge (crown ~6 m)
+      const sc = (treeBlocked && treeBlocked(x, z)) || !onBoardWithin(x, z, 5) ? 0 : TREES[k * 5 + 2];
+      p.set(x, groundY(x, z) - 0.8, z);
+      q.setFromAxisAngle(up, TREES[k * 5 + 3]);
+      s.set(sc, sc * (0.9 + 0.2 * TREES[k * 5 + 4]), sc);
+      hi.setMatrixAt(i, m.compose(p, q, s));
+    }
+    hi.instanceMatrix.needsUpdate = true;
+    hi.computeBoundingSphere();
+    if (lo) lo.boundingSphere = hi.boundingSphere;
+    patch.center.copy(hi.boundingSphere.center);
+    patch.radius = hi.boundingSphere.radius;
   }
-  trees.instanceMatrix.needsUpdate = true;
-  trees.computeBoundingSphere();
+}
+// Phones: near patches get the detailed pine, far ones the simple pine. While the shadow map is
+// being redrawn, every patch uses the detailed pine so the (static) shadows match.
+function lodTrees() {
+  if (!QUALITY.low) return;
+  const all = renderer.shadowMap.needsUpdate;
+  for (const { hi, lo, center, radius } of treePatches) {
+    const near = all || camera.position.distanceTo(center) - radius < QUALITY.treeLodDist;
+    hi.visible = near; lo.visible = !near;
+  }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -963,7 +1024,7 @@ mini.addEventListener('click', (e) => {
 // ---------------------------------------------------------------------------------------
 // UI and main loop
 // ---------------------------------------------------------------------------------------
-const village = createVillage({ scene, sceneData, groundY, onBoard });
+const village = createVillage({ scene, sceneData, groundY, onBoard, movingShadows: !QUALITY.staticShadows });
 roadMap.value = village.roadTexture();
 treeBlocked = (x, z) => village.blocked(x, z, 6);
 const signposts = createSignposts({ scene, sceneData, groundY });
@@ -974,6 +1035,7 @@ function layoutAll() {
   village.layout();
   layoutLabels();
   signposts.layout();
+  renderer.shadowMap.needsUpdate = true; // static shadows (phones) are redrawn after any layout
 }
 layoutAll();
 
@@ -992,20 +1054,22 @@ function applyExag() { // rebuilding 50k trees is heavy, so at most once per fra
   const dy = underMode ? -SKIRT * (Math.sqrt(exag) - Math.sqrt(old)) : t.y * (exag / old - 1);
   t.y += dy; camera.position.y += dy;
 }
-$('trees').addEventListener('change', (e) => { trees.visible = e.target.checked; });
-$('villages').addEventListener('change', (e) => { village.group.visible = e.target.checked; });
+$('trees').addEventListener('change', (e) => { trees.visible = e.target.checked; renderer.shadowMap.needsUpdate = true; });
+$('villages').addEventListener('change', (e) => { village.group.visible = e.target.checked; renderer.shadowMap.needsUpdate = true; });
 $('labelsOn').addEventListener('change', (e) => { labelsOn = e.target.checked; });
 
 function watchDpr() { // fires when the window moves to a screen with a different pixel density
   matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => {
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    dprNow = Math.min(dprNow, window.devicePixelRatio, QUALITY.maxDpr);
+    renderer.setPixelRatio(dprNow);
     sizeMinimap();
+    miniKey.fill(Infinity); // resizing cleared it
     watchDpr();
   }, { once: true });
 }
 watchDpr();
 addEventListener('resize', () => {
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setPixelRatio(dprNow);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
@@ -1029,9 +1093,19 @@ addEventListener('resize', () => {
 trailLabels = createTrailLabels({ scene, camera, controls, canvas, sceneData, groundY, onPick: showCard });
 trailLabels.install();
 
-const people = createPeople({ scene, sceneData, world, groundY, surfaceH, camera, controls });
+const people = createPeople({ scene, sceneData, world, groundY, surfaceH, camera, controls, units: QUALITY.peopleUnits });
 $('people').addEventListener('change', (e) => people.setVisible(e.target.checked));
 
+const tuneDpr = adaptiveDpr((d) => { dprNow = d; renderer.setPixelRatio(d); }, dprNow);
+// The minimap only changes when the camera moves.
+const miniKey = new Float64Array(6);
+function minimapStale() {
+  const a = camera.position, b = controls.target;
+  const k = [a.x, a.y, a.z, b.x, b.y, b.z];
+  let changed = false;
+  for (let i = 0; i < 6; i++) if (Math.abs(k[i] - miniKey[i]) > 0.01) { changed = true; miniKey[i] = k[i]; }
+  return changed;
+}
 let last = performance.now();
 renderer.setAnimationLoop((now) => {
   const dt = Math.min(0.1, (now - last) / 1000);
@@ -1044,10 +1118,12 @@ renderer.setAnimationLoop((now) => {
   village.update(now / 1000);
   controls.update();
   people.update(dt);
+  lodTrees();
   renderer.render(scene, camera);
   updateLabels();
-  drawMinimap();
+  if (minimapStale()) drawMinimap();
+  tuneDpr(now);
   syncNav();
 });
 status('');
-window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels, village, signposts, people };
+window.okemo = { THREE, renderer, scene, camera, controls, world, sceneData, groundY, VIEWS, viewPose, trailLabels, village, signposts, people, lodTrees, QUALITY };
